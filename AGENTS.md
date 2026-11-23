@@ -96,3 +96,7 @@ Correct outdated guidance in place. Most changes need no new docs.
 
 - Keep `docs/internals/` for durable decisions, cross-component constraints and traps the code can't explain. Link to source. Skip field lists, control flow, file catalogs and PR summaries. Comment only on a constraint the code cannot show (1–4 lines).
 - `docs/user/` helps users accomplish tasks. Maintainer runbooks belong in `docs/operations/`. Track work in issues or project items. Keep plans, research and scratch files outside the worktree.
+
+## This fork
+
+This is jklq/t3code, a fork that tracks upstream nightlies. Read [FORK.md](FORK.md) before changing anything: fork changes follow extra rules for compatibility and rebasing. A feature request here means build it and ship it to the user's machines, following FORK.md's "Adding a feature" to the end.
