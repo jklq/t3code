@@ -179,7 +179,8 @@ const makeHandler = Effect.gen(function* () {
       body = read.value;
       if (mayHoldQuotedKeys(body)) {
         const instances = deriveProviderInstanceConfigMap(yield* settings.getSettings);
-        if (instances[scope.thread.providerInstanceId]?.driver === "antigravity") {
+        const driver = instances[scope.thread.providerInstanceId]?.driver;
+        if (driver === "antigravity" || driver === "pool") {
           body = unwrapQuotedArgumentKeys(body);
         }
       }
