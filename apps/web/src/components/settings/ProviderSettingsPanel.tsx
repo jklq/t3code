@@ -117,6 +117,7 @@ import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
+import { PoolMembersSection } from "../../fork/PoolMembersSection";
 import { ProviderInstanceDetail } from "./ProviderInstanceDetail";
 import { ProviderInstanceRow } from "./ProviderInstanceRow";
 import { useSecretSources } from "./SecretSourceInput";
@@ -686,6 +687,8 @@ export function EnvironmentProviderSettings({
         readOnly={readOnly}
         canWriteSettings={canWriteSettings}
         liveProvider={serverProviders.find((candidate) => candidate.instanceId === row.instanceId)}
+        serverProviders={serverProviders}
+        providerInstances={settings.providerInstances}
         isUpdateDispatching={updatingProviderInstanceIds.has(row.instanceId)}
         showProjectOverride={enablement.projectScoped}
         projectOverridden={enablement.overridden}
@@ -966,6 +969,8 @@ function ProviderInstanceEntry({
   readOnly,
   canWriteSettings,
   liveProvider,
+  serverProviders,
+  providerInstances,
   isUpdateDispatching,
   showProjectOverride,
   projectOverridden,
@@ -986,6 +991,8 @@ function ProviderInstanceEntry({
   readonly readOnly: boolean;
   readonly canWriteSettings: boolean;
   readonly liveProvider: ServerProvider | undefined;
+  readonly serverProviders: ReadonlyArray<ServerProvider>;
+  readonly providerInstances: UnifiedSettings["providerInstances"];
   readonly isUpdateDispatching: boolean;
   readonly showProjectOverride: boolean;
   readonly projectOverridden: boolean;
@@ -1101,7 +1108,17 @@ function ProviderInstanceEntry({
     signInKey,
     keyRow,
   }) =>
-    driver === "antigravity" ? (
+    driver === "pool" ? (
+      <PoolMembersSection
+        instance={instance}
+        providerInstances={providerInstances}
+        serverProviders={serverProviders}
+        readOnly={readOnly}
+        onUpdate={(next) => {
+          void onUpdate(next);
+        }}
+      />
+    ) : driver === "antigravity" ? (
       <ProviderSetupSection {...setupProps} />
     ) : codexSetupMode === "managed" ? (
       <CodexSetupSection
