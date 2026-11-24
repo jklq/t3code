@@ -24,6 +24,21 @@ import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
 
+export function antigravityWindowLimitsModel(
+  window: Pick<ServerProviderUsageWindow, "id">,
+  model: string | null,
+): boolean {
+  const base = model?.slice(model.lastIndexOf("/") + 1);
+  const family = base?.match(/^(gemini|claude|gpt)-/)?.[1];
+  const pool = window.id.match(/^(gemini|3p|claude|gpt)-/)?.[1];
+  if (family === undefined || pool === undefined) return true;
+  if (pool !== "gemini") return family !== "gemini";
+  if (family !== "gemini") return false;
+  // The CLI reports shared Gemini buckets. Cached snapshots can still have Argon and Carbon buckets.
+  const variant = window.id.match(/^gemini-(argon|carbon)-/)?.[1];
+  return variant === undefined || base?.includes(variant) === true;
+}
+
 export function exhaustedUsageWindow(
   provider: ServerProvider | undefined,
   now: number,
@@ -48,18 +63,8 @@ export function exhaustedUsageWindow(
       const auto = exhausted.find((window) => window.id === "autoPercentUsed");
       return /^(auto|default|grok|composer)/.test(model) ? auto && api : api;
     }
-    case "antigravity": {
-      // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
-      const family = model.match(/^(gemini|claude|gpt)-/)?.[1];
-      return exhausted.find((window) => {
-        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
-        return (
-          pool === undefined ||
-          family === undefined ||
-          (pool === "gemini") === (family === "gemini")
-        );
-      });
-    }
+    case "antigravity":
+      return exhausted.find((window) => antigravityWindowLimitsModel(window, model));
     case "codex": {
       // Seat-based plans spend credits only past their plan windows, so the credit cap blocks only plans without them.
       const hasPlanWindows = windows.some(
