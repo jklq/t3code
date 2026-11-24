@@ -28,12 +28,14 @@ import {
   type ProviderInstanceEnvironmentVariable,
 } from "@t3tools/contracts/providerInstance";
 import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
+import { parsePoolConfig, POOL_DRIVER_KIND } from "@t3tools/shared/usageLimits";
 import * as Schema from "effect/Schema";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { AlertTriangleIcon, CheckIcon, ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
 import { type FormEvent, type KeyboardEvent, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 
+import { defaultPoolMemberIds, PoolMembersPicker } from "../../fork/PoolMembersSection";
 import {
   useEnvironmentSettings,
   usePersistEnvironmentProviderInstanceMutation,
@@ -347,12 +349,22 @@ export function AddProviderInstanceDialog({
   const key = choiceKey(choice);
   const driver = choice.kind === "provider" ? choice.driver : ACP_DRIVER_KIND;
   const definition = providerClients.get(driver) ?? ACP_DEFINITION;
-  const draft = drafts[key] ?? newDraft(choice);
+  const initialDraft = (target: Choice): Draft =>
+    target.kind === "provider" && target.driver === POOL_DRIVER_KIND
+      ? {
+          ...newDraft(target),
+          config: {
+            memberDriver: "antigravity",
+            memberInstanceIds: defaultPoolMemberIds(settings.providerInstances, serverProviders),
+          },
+        }
+      : newDraft(target);
+  const draft = drafts[key] ?? initialDraft(choice);
   const updateDraft = (patch: Partial<Draft>) => {
     setSaveError(null);
     setDrafts((existing) => ({
       ...existing,
-      [key]: { ...(existing[key] ?? newDraft(choice)), ...patch },
+      [key]: { ...(existing[key] ?? initialDraft(choice)), ...patch },
     }));
   };
 
@@ -714,6 +726,23 @@ export function AddProviderInstanceDialog({
                         }
                       />
                     </SettingsGroup>
+
+                    {driver === POOL_DRIVER_KIND ? (
+                      <SettingsGroup>
+                        <PoolMembersPicker
+                          memberInstanceIds={parsePoolConfig(draft.config).memberInstanceIds}
+                          providerInstances={settings.providerInstances}
+                          serverProviders={serverProviders}
+                          onChange={(memberInstanceIds) =>
+                            setConfig({
+                              ...draft.config,
+                              memberDriver: "antigravity",
+                              memberInstanceIds: [...memberInstanceIds],
+                            })
+                          }
+                        />
+                      </SettingsGroup>
+                    ) : null}
 
                     <Collapsible
                       data-advanced
