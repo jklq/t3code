@@ -13,6 +13,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -104,6 +105,35 @@ const launchContinuationThread = Effect.fn("PoolCoordinator.launchContinuationTh
   },
 );
 
+/**
+ * Repairs legacy pool provider threads whose persisted `nativeThreadRef.driver` still names the
+ * underlying member driver (e.g. "antigravity"), which ProviderSessionManager rejects as a
+ * different provider integration when opening the session for a continuation turn.
+ */
+export const repairPoolProviderThreadRefs = Effect.fn(
+  "PoolCoordinator.repairPoolProviderThreadRefs",
+)(function* () {
+  const maybeSql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  if (Option.isNone(maybeSql)) return;
+  const sql = maybeSql.value;
+  yield* sql`
+      UPDATE orchestration_v2_projection_provider_threads
+      SET payload_json = json_set(payload_json, '$.nativeThreadRef.driver', ${POOL_DRIVER_KIND})
+      WHERE driver = ${POOL_DRIVER_KIND}
+        AND CASE
+          WHEN json_valid(payload_json)
+          THEN json_extract(payload_json, '$.nativeThreadRef.driver') IS NOT NULL
+            AND json_extract(payload_json, '$.nativeThreadRef.driver') != ${POOL_DRIVER_KIND}
+          ELSE 0
+        END
+    `.pipe(
+    Effect.asVoid,
+    Effect.catchCause((cause) =>
+      Effect.logWarning("fork.pool.repair-native-thread-ref-failed", { cause }),
+    ),
+  );
+});
+
 /** Bridges ProviderInstanceRegistry + ProviderRegistry into PoolRuntimeRegistry. */
 export const layerBridge: Layer.Layer<
   never,
@@ -116,6 +146,8 @@ export const layerBridge: Layer.Layer<
     const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const providers = yield* ProviderRegistry.ProviderRegistry;
+
+    yield* repairPoolProviderThreadRefs();
 
     yield* poolRegistry.attachHost({
       getInstance: (id) => instances.getInstance(id),
