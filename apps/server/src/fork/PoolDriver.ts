@@ -291,6 +291,14 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
       ...thread,
       driver: memberInstance.driverKind,
       providerInstanceId: memberInstance.instanceId,
+      ...(thread.nativeThreadRef === null
+        ? {}
+        : {
+            nativeThreadRef: {
+              ...thread.nativeThreadRef,
+              driver: memberInstance.driverKind,
+            },
+          }),
     });
 
     const rewriteProviderThreadForPool = (
@@ -301,6 +309,14 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
       ...thread,
       driver: POOL_DRIVER_KIND,
       providerInstanceId: instanceId,
+      ...(thread.nativeThreadRef === null
+        ? {}
+        : {
+            nativeThreadRef: {
+              ...thread.nativeThreadRef,
+              driver: POOL_DRIVER_KIND,
+            },
+          }),
       // Carries the bound member instance so the web composer icon reflects the active account.
       nativeMetadata: {
         ...thread.nativeMetadata,
@@ -608,6 +624,14 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
               .ensureThread({
                 ...input,
                 modelSelection: rewriteModelSelectionToMember(input.modelSelection, memberId),
+                ...(input.existingProviderThread
+                  ? {
+                      existingProviderThread: rewriteProviderThreadForMember(
+                        input.existingProviderThread,
+                        memberInstance,
+                      ),
+                    }
+                  : {}),
               })
               .pipe(
                 Effect.map((thread) =>
@@ -686,11 +710,18 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                 },
               }
             : {}),
-          steerTurn: (input) =>
-            memberSession.steerTurn({
+          steerTurn: (input) => {
+            if (input.modelSelection) currentModel = input.modelSelection.model;
+            return memberSession.steerTurn({
               ...input,
               providerThread: rewriteProviderThreadForMember(input.providerThread, memberInstance),
-            }),
+              ...(input.modelSelection
+                ? {
+                    modelSelection: rewriteModelSelectionToMember(input.modelSelection, memberId),
+                  }
+                : {}),
+            });
+          },
           ...(memberSession.applyModelSelection
             ? {
                 applyModelSelection: (input) => {
@@ -881,6 +912,11 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                   input.sourceProviderThread,
                   memberInstance,
                 ),
+                ...(input.modelSelection
+                  ? {
+                      modelSelection: rewriteModelSelectionToMember(input.modelSelection, memberId),
+                    }
+                  : {}),
               })
               .pipe(
                 Effect.map((thread) =>
