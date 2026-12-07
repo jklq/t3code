@@ -70,8 +70,10 @@ function makeFakeMemberInstance(
 ): {
   readonly instance: ProviderInstance;
   readonly openedModelSelections: Array<string>;
+  readonly resumedThreads: Array<OrchestrationV2ProviderThread>;
 } {
   const openedModelSelections: Array<string> = [];
+  const resumedThreads: Array<OrchestrationV2ProviderThread> = [];
   const driver = snapshot.driver;
   const instanceId = snapshot.instanceId;
   const now = DateTime.makeUnsafe("2026-11-24T01:00:00.000Z");
@@ -97,7 +99,11 @@ function makeFakeMemberInstance(
     providerSessionId: providerSession.id,
     appThreadId: threadId,
     ownerNodeId: null,
-    nativeThreadRef: null,
+    nativeThreadRef: {
+      driver,
+      nativeId: `native-${threadId}`,
+      strength: "strong",
+    },
     nativeConversationHeadRef: null,
     status: "idle",
     firstRunOrdinal: null,
@@ -128,7 +134,10 @@ function makeFakeMemberInstance(
         providerSession: { ...providerSession, id: input.providerSessionId },
         events: Stream.fromQueue(eventQueue),
         ensureThread: (ensureInput) => Effect.succeed(makeThread(ensureInput.threadId)),
-        resumeThread: (resumeInput) => Effect.succeed(resumeInput.providerThread),
+        resumeThread: (resumeInput) => {
+          resumedThreads.push(resumeInput.providerThread);
+          return Effect.succeed(resumeInput.providerThread);
+        },
         startTurn: () => Effect.void,
         steerTurn: () => Effect.void,
         interruptTurn: () => Effect.void,
@@ -182,7 +191,7 @@ function makeFakeMemberInstance(
     },
   };
 
-  return { instance, openedModelSelections };
+  return { instance, openedModelSelections, resumedThreads };
 }
 
 describe("PoolDriver", () => {
@@ -262,7 +271,54 @@ describe("PoolDriver", () => {
           });
           expect(ensured.driver).toBe(POOL_DRIVER_KIND);
           expect(ensured.providerInstanceId).toBe(ProviderInstanceId.make("pool_main"));
+          expect(ensured.nativeThreadRef).toEqual({
+            driver: POOL_DRIVER_KIND,
+            nativeId: `native-${threadId}`,
+            strength: "strong",
+          });
           expect(ensured.nativeMetadata?.modelSelection?.instanceId).toBe(laSnapshot.instanceId);
+
+          // Continuing the thread translates nativeThreadRef.driver back to the member driver
+          // on the way in and back to pool on the way out, matching ProviderSessionManager's
+          // expectedDriver check.
+          const resumed = yield* session.resumeThread({
+            providerThread: ensured,
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("pool_main"),
+              model: "gemini-4-neon",
+            },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: "/tmp",
+            },
+          });
+          expect(la.resumedThreads[0]?.driver).toBe(laSnapshot.driver);
+          expect(la.resumedThreads[0]?.nativeThreadRef?.driver).toBe(laSnapshot.driver);
+          expect(resumed.driver).toBe(POOL_DRIVER_KIND);
+          expect(resumed.nativeThreadRef?.driver).toBe(POOL_DRIVER_KIND);
+
+          // Emitted provider_thread.updated events also rewrite nativeThreadRef.driver to pool.
+          yield* Queue.offer(laEvents, {
+            type: "provider_thread.updated",
+            driver: laSnapshot.driver,
+            providerThread: {
+              ...ensured,
+              driver: laSnapshot.driver,
+              providerInstanceId: laSnapshot.instanceId,
+              nativeThreadRef: {
+                driver: laSnapshot.driver,
+                nativeId: `native-${threadId}`,
+                strength: "strong",
+              },
+            },
+          });
+          const threadUpdated = yield* session.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(threadUpdated[0]?.type).toBe("provider_thread.updated");
+          if (threadUpdated[0]?.type === "provider_thread.updated") {
+            expect(threadUpdated[0].providerThread.driver).toBe(POOL_DRIVER_KIND);
+            expect(threadUpdated[0].providerThread.nativeThreadRef?.driver).toBe(POOL_DRIVER_KIND);
+          }
 
           // Simulate LA hitting usage_limit while Albert is still available.
           yield* Queue.offer(laEvents, {
