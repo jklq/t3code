@@ -192,6 +192,13 @@ export const layerLimitRecovery: Layer.Layer<
     const settings = yield* ServerSettings.ServerSettingsService;
     const ids = yield* IdAllocator.IdAllocatorV2;
 
+    yield* poolRegistry.attachSubagentClassifier((threadId) =>
+      projections.getThread(threadId).pipe(
+        Effect.map((thread) => thread.lineage?.relationshipToParent === "subagent"),
+        Effect.orElseSucceed(() => false),
+      ),
+    );
+
     // Immediate failover worker: drains PoolAdapter's failover queue and spawns continuation threads.
     yield* forkParked(
       Effect.forever(
@@ -199,6 +206,7 @@ export const layerLimitRecovery: Layer.Layer<
           const request = yield* poolRegistry.takeFailover;
           yield* Effect.gen(function* () {
             const sourceThread = yield* projections.getThread(request.sourceThreadId);
+            if (sourceThread.lineage?.relationshipToParent === "subagent") return;
             const commandId = CommandId.make(
               `pool-failover:${request.sourceThreadId}:${request.runOrdinal}:${request.targetMemberInstanceId}`,
             );
@@ -235,6 +243,7 @@ export const layerLimitRecovery: Layer.Layer<
           .getThread(threadId)
           .pipe(Effect.orElseSucceed(() => null));
         if (sourceThread === null) return false;
+        if (sourceThread.lineage?.relationshipToParent === "subagent") return false;
         const currentSettings = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
         const instanceConfig = currentSettings?.providerInstances[sourceThread.providerInstanceId];
         if (instanceConfig?.driver !== POOL_DRIVER_KIND) return false;
@@ -253,6 +262,7 @@ export const layerLimitRecovery: Layer.Layer<
           model: sourceThread.modelSelection.model,
           now: nowMs,
           cooldowns,
+          activeSessionCounts: yield* poolRegistry.getActiveSessionCounts,
         });
         const targetMemberInstanceId =
           selection.selected?.instanceId ??
