@@ -268,6 +268,7 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
         model,
         now: nowMs,
         cooldowns,
+        activeSessionCounts: yield* poolRegistry.getActiveSessionCounts,
       });
       const candidateId = selection.selected?.instanceId ?? memberIds[0];
       if (!candidateId) return undefined;
@@ -347,12 +348,19 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
             : { type: "apply_on_next_turn" as const },
         ),
       openSession: Effect.fn("PoolAdapter.openSession")(function* (openInput) {
-        const existingBinding = yield* poolRegistry.getThreadBinding(openInput.threadId);
-        const stickyId =
-          existingBinding?.poolInstanceId === instanceId
-            ? existingBinding.memberInstanceId
-            : undefined;
-        const resolved = yield* resolveMemberForModel(openInput.modelSelection.model, stickyId);
+        const resolved = yield* poolRegistry.withSelectionLock(
+          Effect.gen(function* () {
+            const existingBinding = yield* poolRegistry.getThreadBinding(openInput.threadId);
+            const stickyId =
+              existingBinding?.poolInstanceId === instanceId
+                ? existingBinding.memberInstanceId
+                : undefined;
+            const choice = yield* resolveMemberForModel(openInput.modelSelection.model, stickyId);
+            if (!choice) return undefined;
+            yield* poolRegistry.trackActiveSession(choice.memberId);
+            return choice;
+          }),
+        );
         if (!resolved) {
           return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
             driver: POOL_DRIVER_KIND,
@@ -437,6 +445,42 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                   },
                 },
               ];
+            case "subagent.updated":
+              return [
+                {
+                  ...event,
+                  driver: POOL_DRIVER_KIND,
+                  subagent: {
+                    ...event.subagent,
+                    driver: POOL_DRIVER_KIND,
+                    providerInstanceId: instanceId,
+                    ...(event.subagent.modelSelection === undefined
+                      ? {}
+                      : {
+                          modelSelection: {
+                            ...event.subagent.modelSelection,
+                            instanceId,
+                          },
+                        }),
+                  },
+                },
+              ];
+            case "turn_item.updated":
+              return [
+                {
+                  ...event,
+                  driver: POOL_DRIVER_KIND,
+                  ...(event.turnItem.type === "subagent"
+                    ? {
+                        turnItem: {
+                          ...event.turnItem,
+                          driver: POOL_DRIVER_KIND,
+                          providerInstanceId: instanceId,
+                        },
+                      }
+                    : {}),
+                },
+              ];
             case "turn.terminal": {
               if (event.status !== "failed" || event.failure.class !== "usage_limit") {
                 return [{ ...event, driver: POOL_DRIVER_KIND }];
@@ -460,7 +504,9 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
 
               const memberSnapshots = yield* readMemberSnapshots;
               const cooldowns = yield* poolRegistry.getCooldowns(nowMs);
+              const activeSessionCounts = yield* poolRegistry.getActiveSessionCounts;
               const chainDepth = yield* poolRegistry.getFailoverDepth(openInput.threadId);
+              const isSubagent = yield* poolRegistry.isSubagentThread(openInput.threadId);
 
               const nextChoice = selectPoolMember({
                 members: memberSnapshots,
@@ -468,9 +514,17 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                 now: nowMs,
                 cooldowns,
                 excludeInstanceIds: new Set([memberId]),
+                activeSessionCounts,
               });
 
-              if (nextChoice.selected !== null && !nextChoice.allDepleted && chainDepth < maxHops) {
+              // Delegated subagent threads must fail honestly so the parent wakes and can retry
+              // (picking another account via the recorded cooldown) instead of detaching a top-level thread.
+              if (
+                !isSubagent &&
+                nextChoice.selected !== null &&
+                !nextChoice.allDepleted &&
+                chainDepth < maxHops
+              ) {
                 const failedLabel = memberDisplayName(allSnapshots, memberId);
                 const targetLabel = memberDisplayName(allSnapshots, nextChoice.selected.instanceId);
                 yield* poolRegistry.enqueueFailover({
