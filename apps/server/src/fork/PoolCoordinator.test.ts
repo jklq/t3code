@@ -1,13 +1,10 @@
+// oxlint-disable t3code/no-mock-soup-in-tests -- Fork unit tests stub orchestration and provider services to exercise PoolCoordinator in isolation
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { it } from "@effect/vitest";
-import {
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-  type OrchestrationV2AppThread,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { POOL_DRIVER_KIND } from "@t3tools/shared/usageLimits";
 import * as Effect from "effect/Effect";
@@ -99,7 +96,7 @@ describe("PoolCoordinator", () => {
             Layer.provide(
               Layer.mergeAll(
                 poolRegistryLayer,
-                IdAllocator.layer,
+                IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
                 Layer.mock(ProjectionStore.ProjectionStoreV2)({
                   getThread: () => Effect.succeed(sourceThread),
                 }),
@@ -179,6 +176,99 @@ describe("PoolCoordinator", () => {
           expect(yield* Queue.take(disarmed)).toBe(sourceThreadId);
         }).pipe(Effect.provide(testLayer));
       }),
+  );
+
+  it.effect("classifies subagent threads and declines top-level limit recovery for them", () =>
+    Effect.gen(function* () {
+      const poolInstanceId = ProviderInstanceId.make("pool_main");
+      const albertId = ProviderInstanceId.make("ag_albert");
+      const subagentThreadId = ThreadId.make("thread-subagent-child");
+      const rootThreadId = ThreadId.make("thread-root-parent");
+      const projectId = ProjectId.make("project-1");
+
+      const makeThread = (
+        id: ThreadId,
+        relationshipToParent: "subagent" | null,
+      ): OrchestrationV2AppThread =>
+        ({
+          id,
+          projectId,
+          title: "Subagent work",
+          providerInstanceId: poolInstanceId,
+          modelSelection: {
+            instanceId: poolInstanceId,
+            model: "gemini-4-neon",
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          worktreePath: null,
+          branch: null,
+          lineage: {
+            parentThreadId: relationshipToParent ? rootThreadId : null,
+            relationshipToParent,
+            rootThreadId,
+          },
+        }) as unknown as OrchestrationV2AppThread;
+
+      const threads = new Map<ThreadId, OrchestrationV2AppThread>([
+        [subagentThreadId, makeThread(subagentThreadId, "subagent")],
+        [rootThreadId, makeThread(rootThreadId, null)],
+      ]);
+      const launched = yield* Queue.unbounded<ThreadLaunchService.ThreadLaunchInput>();
+
+      const poolRegistryLayer = PoolRuntimeRegistry.layerMemory;
+      const testLayer = Layer.mergeAll(
+        poolRegistryLayer,
+        PoolCoordinator.layerLimitRecovery.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              poolRegistryLayer,
+              IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: (id) => Effect.succeed(threads.get(id)!),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                autoArmLimitRecovery: () => Effect.succeed({} as never),
+              }),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+                launch: (input) => Queue.offer(launched, input).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  providerInstances: {
+                    [poolInstanceId]: {
+                      driver: POOL_DRIVER_KIND,
+                      displayName: "Pool",
+                      enabled: true,
+                      config: {
+                        memberDriver: "antigravity",
+                        memberInstanceIds: [albertId],
+                      },
+                    },
+                  },
+                } as never),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
+        const recovery = yield* PoolCoordinator.PoolLimitRecovery;
+
+        expect(yield* poolRegistry.isSubagentThread(subagentThreadId)).toBe(true);
+        expect(yield* poolRegistry.isSubagentThread(rootThreadId)).toBe(false);
+
+        const handled = yield* recovery.tryRecoverPoolThread({
+          threadId: subagentThreadId,
+          runId: RunId.make("run-sub-1"),
+          resetAt: "2099-01-01T02:00:00.000Z",
+        });
+        expect(handled).toBe(false);
+        expect(yield* Queue.size(launched)).toBe(0);
+      }).pipe(Effect.provide(testLayer));
+    }),
   );
 
   it.effect(
