@@ -12,6 +12,8 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
@@ -98,6 +100,10 @@ export interface PoolRuntimeRegistryHost {
 
 export interface PoolRuntimeRegistryShape {
   readonly attachHost: (host: PoolRuntimeRegistryHost) => Effect.Effect<void>;
+  readonly attachSubagentClassifier: (
+    isSubagentThread: (threadId: ThreadId) => Effect.Effect<boolean>,
+  ) => Effect.Effect<void>;
+  readonly isSubagentThread: (threadId: ThreadId) => Effect.Effect<boolean>;
   readonly publishSnapshots: (snapshots: ReadonlyArray<ServerProvider>) => Effect.Effect<void>;
   readonly getSnapshots: Effect.Effect<ReadonlyArray<ServerProvider>>;
   readonly streamSnapshots: Stream.Stream<ReadonlyArray<ServerProvider>>;
@@ -105,6 +111,11 @@ export interface PoolRuntimeRegistryShape {
     instanceId: ProviderInstanceId,
   ) => Effect.Effect<ProviderInstance | undefined>;
   readonly refreshMemberInstance: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
+  readonly getActiveSessionCounts: Effect.Effect<ReadonlyMap<ProviderInstanceId, number>>;
+  readonly trackActiveSession: (
+    memberInstanceId: ProviderInstanceId,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  readonly withSelectionLock: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   readonly getThreadBinding: (threadId: ThreadId) => Effect.Effect<PoolThreadBinding | undefined>;
   readonly setThreadBinding: (input: {
     readonly threadId: ThreadId;
@@ -134,6 +145,11 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
 ) {
   const snapshotsRef = yield* SubscriptionRef.make<ReadonlyArray<ServerProvider>>([]);
   const hostRef = yield* Ref.make<PoolRuntimeRegistryHost | null>(null);
+  const subagentClassifierRef = yield* Ref.make<
+    ((threadId: ThreadId) => Effect.Effect<boolean>) | null
+  >(null);
+  const activeSessionsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, number>>(new Map());
+  const selectionLock = yield* Semaphore.make(1);
   const failoverQueue = yield* Queue.unbounded<PoolFailoverRequest>();
   const stateRef = yield* Ref.make<PersistedPoolState>(initialState);
 
@@ -151,6 +167,17 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
     attachHost: Effect.fn("PoolRuntimeRegistry.attachHost")((host: PoolRuntimeRegistryHost) =>
       Ref.set(hostRef, host),
     ),
+    attachSubagentClassifier: Effect.fn("PoolRuntimeRegistry.attachSubagentClassifier")(
+      (classifier: (threadId: ThreadId) => Effect.Effect<boolean>) =>
+        Ref.set(subagentClassifierRef, classifier),
+    ),
+    isSubagentThread: Effect.fn("PoolRuntimeRegistry.isSubagentThread")(function* (
+      threadId: ThreadId,
+    ) {
+      const classifier = yield* Ref.get(subagentClassifierRef);
+      if (classifier === null) return false;
+      return yield* classifier(threadId).pipe(Effect.orElseSucceed(() => false));
+    }),
     publishSnapshots: Effect.fn("PoolRuntimeRegistry.publishSnapshots")(
       (snapshots: ReadonlyArray<ServerProvider>) => SubscriptionRef.set(snapshotsRef, snapshots),
     ),
@@ -170,6 +197,32 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
       if (host === null) return;
       yield* host.refreshInstance(instanceId);
     }),
+    getActiveSessionCounts: Ref.get(activeSessionsRef),
+    trackActiveSession: Effect.fn("PoolRuntimeRegistry.trackActiveSession")(function* (
+      memberInstanceId: ProviderInstanceId,
+    ) {
+      yield* Effect.acquireRelease(
+        Ref.update(activeSessionsRef, (current) => {
+          const next = new Map(current);
+          next.set(memberInstanceId, (next.get(memberInstanceId) ?? 0) + 1);
+          return next;
+        }),
+        () =>
+          Ref.update(activeSessionsRef, (current) => {
+            const count = (current.get(memberInstanceId) ?? 0) - 1;
+            const next = new Map(current);
+            if (count <= 0) {
+              next.delete(memberInstanceId);
+            } else {
+              next.set(memberInstanceId, count);
+            }
+            return next;
+          }),
+      );
+    }),
+    withSelectionLock: Effect.fn("PoolRuntimeRegistry.withSelectionLock")(
+      <A, E, R>(effect: Effect.Effect<A, E, R>) => selectionLock.withPermits(1)(effect),
+    ),
     getThreadBinding: Effect.fn("PoolRuntimeRegistry.getThreadBinding")((threadId: ThreadId) =>
       Ref.get(stateRef).pipe(Effect.map((state) => state.threadBindings[threadId])),
     ),

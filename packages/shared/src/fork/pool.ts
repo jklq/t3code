@@ -266,6 +266,7 @@ export function selectPoolMember(input: {
   readonly now: number;
   readonly cooldowns?: ReadonlyMap<string, number> | undefined;
   readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
+  readonly activeSessionCounts?: ReadonlyMap<ProviderInstanceId, number> | undefined;
 }): PoolSelectionResult {
   const eligible = input.members.filter(
     (member) => isEligiblePoolMember(member) && !input.excludeInstanceIds?.has(member.instanceId),
@@ -282,6 +283,7 @@ export function selectPoolMember(input: {
   const evaluated = eligible.map((provider, index) => ({
     provider,
     index,
+    activeSessions: Math.max(0, input.activeSessionCounts?.get(provider.instanceId) ?? 0),
     depletion: evaluatePoolMemberDepletion({
       provider,
       model: input.model,
@@ -306,11 +308,19 @@ export function selectPoolMember(input: {
         Number(b.score.hasComfortableHeadroom) - Number(a.score.hasComfortableHeadroom);
       if (headroomDiff !== 0) return headroomDiff;
       if (a.score.hasComfortableHeadroom) {
+        if (a.activeSessions !== b.activeSessions) {
+          return a.activeSessions - b.activeSessions;
+        }
         if (a.score.paceScore !== b.score.paceScore) {
           return a.score.paceScore - b.score.paceScore;
         }
-      } else if (a.score.runway !== b.score.runway) {
-        return b.score.runway - a.score.runway;
+      } else {
+        if (a.score.runway !== b.score.runway) {
+          return b.score.runway - a.score.runway;
+        }
+        if (a.activeSessions !== b.activeSessions) {
+          return a.activeSessions - b.activeSessions;
+        }
       }
       if (a.score.bottleneckUsed !== b.score.bottleneckUsed) {
         return a.score.bottleneckUsed - b.score.bottleneckUsed;

@@ -1,4 +1,5 @@
 import {
+  NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -6,6 +7,7 @@ import {
   ProviderTurnId,
   PositiveInt,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type ServerProvider,
@@ -436,5 +438,210 @@ describe("PoolDriver", () => {
           }
         }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
       ),
+  );
+
+  it.effect(
+    "spreads concurrent sessions across comfortable accounts, rewrites subagent events, and fails subagent usage limits honestly",
+    () =>
+      Effect.gen(function* () {
+        const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
+        const albertSnapshot = makeMemberSnapshot("ag_albert", "Albert", 30);
+        const laSnapshot = makeMemberSnapshot("ag_la", "LA", 10);
+
+        const albertEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const laEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const albert = makeFakeMemberInstance(albertSnapshot, albertEvents);
+        const la = makeFakeMemberInstance(laSnapshot, laEvents);
+
+        const byId = new Map<ProviderInstanceId, ProviderInstance>([
+          [albertSnapshot.instanceId, albert.instance],
+          [laSnapshot.instanceId, la.instance],
+        ]);
+
+        const subagentThreadId = ThreadId.make("thread-subagent-1");
+        yield* poolRegistry.attachHost({
+          getInstance: (id) => Effect.succeed(byId.get(id)),
+          refreshInstance: () => Effect.void,
+        });
+        yield* poolRegistry.attachSubagentClassifier((id) =>
+          Effect.succeed(id === subagentThreadId),
+        );
+        yield* poolRegistry.publishSnapshots([albertSnapshot, laSnapshot]);
+
+        const poolInstanceId = ProviderInstanceId.make("pool_main");
+        const pool = yield* PoolDriver.create({
+          instanceId: poolInstanceId,
+          displayName: "Pool",
+          accentColor: undefined,
+          environment: [],
+          enabled: true,
+          config: {
+            memberDriver: "antigravity",
+            memberInstanceIds: [albertSnapshot.instanceId, laSnapshot.instanceId],
+          },
+        });
+
+        const open = (threadId: ThreadId, sessionId: string) =>
+          pool.orchestrationAdapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(sessionId),
+            modelSelection: {
+              instanceId: poolInstanceId,
+              model: "gemini-4-neon",
+            },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: "/tmp",
+            },
+          });
+
+        // 1. Two concurrent sessions spread across LA then Albert, and closing scopes releases counts.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const [s1, s2] = yield* Effect.all(
+              [
+                open(subagentThreadId, "ps-sub-1"),
+                open(ThreadId.make("thread-subagent-2"), "ps-sub-2"),
+              ],
+              { concurrency: "unbounded" },
+            );
+            expect(la.openedModelSelections).toHaveLength(1);
+            expect(albert.openedModelSelections).toHaveLength(1);
+
+            const counts = yield* poolRegistry.getActiveSessionCounts;
+            expect(counts.get(laSnapshot.instanceId)).toBe(1);
+            expect(counts.get(albertSnapshot.instanceId)).toBe(1);
+
+            // 2. Native subagent events rewrite driver and providerInstanceId to the pool.
+            const now = DateTime.makeUnsafe("2026-11-24T01:00:00.000Z");
+            const subagentNodeId = NodeId.make("node-sub-1");
+            const activeEvents =
+              (yield* poolRegistry.getThreadBinding(subagentThreadId))?.memberInstanceId ===
+              laSnapshot.instanceId
+                ? laEvents
+                : albertEvents;
+            const activeSession = s1;
+            void s2;
+
+            yield* Queue.offer(activeEvents, {
+              type: "subagent.updated",
+              driver: laSnapshot.driver,
+              subagent: {
+                id: subagentNodeId,
+                threadId: subagentThreadId,
+                runId: null,
+                parentNodeId: NodeId.make("node-root"),
+                origin: "provider_native",
+                createdBy: "agent",
+                driver: laSnapshot.driver,
+                providerInstanceId: laSnapshot.instanceId,
+                providerThreadId: null,
+                childThreadId: null,
+                nativeTaskRef: null,
+                prompt: "Inspect code",
+                title: "Research",
+                model: "gemini-4-neon",
+                modelSelection: {
+                  instanceId: laSnapshot.instanceId,
+                  model: "gemini-4-neon",
+                },
+                status: "running",
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            });
+            yield* Queue.offer(activeEvents, {
+              type: "turn_item.updated",
+              driver: laSnapshot.driver,
+              turnItem: {
+                id: TurnItemId.make("item-sub-1"),
+                threadId: subagentThreadId,
+                runId: null,
+                nodeId: subagentNodeId,
+                providerThreadId: ProviderThreadId.make("pt-1"),
+                providerTurnId: ProviderTurnId.make("turn-1"),
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: PositiveInt.make(1),
+                status: "running",
+                title: "Research",
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                type: "subagent",
+                subagentId: subagentNodeId,
+                origin: "provider_native",
+                driver: laSnapshot.driver,
+                providerInstanceId: laSnapshot.instanceId,
+                childThreadId: null,
+                prompt: "Inspect code",
+                result: null,
+              },
+            });
+
+            const projected = yield* activeSession.events.pipe(Stream.take(2), Stream.runCollect);
+            expect(projected[0]?.type).toBe("subagent.updated");
+            if (projected[0]?.type === "subagent.updated") {
+              expect(projected[0].driver).toBe(POOL_DRIVER_KIND);
+              expect(projected[0].subagent.driver).toBe(POOL_DRIVER_KIND);
+              expect(projected[0].subagent.providerInstanceId).toBe(poolInstanceId);
+              expect(projected[0].subagent.modelSelection?.instanceId).toBe(poolInstanceId);
+            }
+            expect(projected[1]?.type).toBe("turn_item.updated");
+            if (
+              projected[1]?.type === "turn_item.updated" &&
+              projected[1].turnItem.type === "subagent"
+            ) {
+              expect(projected[1].driver).toBe(POOL_DRIVER_KIND);
+              expect(projected[1].turnItem.driver).toBe(POOL_DRIVER_KIND);
+              expect(projected[1].turnItem.providerInstanceId).toBe(poolInstanceId);
+            }
+
+            // 3. Subagent usage_limit records cooldown and fails honestly without detached failover.
+            yield* Queue.offer(activeEvents, {
+              type: "turn.terminal",
+              driver: laSnapshot.driver,
+              providerThreadId: ProviderThreadId.make("pt-1"),
+              providerTurnId: ProviderTurnId.make("turn-1"),
+              runOrdinal: PositiveInt.make(1),
+              failureItemOrdinal: PositiveInt.make(1),
+              status: "failed",
+              failure: makeProviderFailure({
+                class: "usage_limit",
+                message: "Quota exhausted",
+                resetAt: "2099-01-01T05:00:00.000Z",
+              }),
+              threadDisposition: "reusable",
+            });
+
+            const terminal = (yield* activeSession.events.pipe(
+              Stream.take(1),
+              Stream.runCollect,
+            ))[0];
+            expect(terminal?.type).toBe("turn.terminal");
+            if (terminal?.type === "turn.terminal") {
+              expect(terminal.status).toBe("failed");
+              if (terminal.status === "failed") {
+                expect(terminal.failure.class).toBe("usage_limit");
+              }
+            }
+          }),
+        );
+
+        // After scope closes, active session counts return to 0 and a retry thread avoids the cooled-down member.
+        const countsAfterClose = yield* poolRegistry.getActiveSessionCounts;
+        expect(countsAfterClose.size).toBe(0);
+
+        const failedMemberId = (yield* poolRegistry.getThreadBinding(subagentThreadId))
+          ?.memberInstanceId;
+        const retryThreadId = ThreadId.make("thread-subagent-retry");
+        yield* Effect.scoped(open(retryThreadId, "ps-sub-retry"));
+        const retryBinding = yield* poolRegistry.getThreadBinding(retryThreadId);
+        expect(retryBinding?.memberInstanceId).toBeDefined();
+        expect(retryBinding?.memberInstanceId).not.toBe(failedMemberId);
+      }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
   );
 });

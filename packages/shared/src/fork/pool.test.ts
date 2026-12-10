@@ -269,6 +269,28 @@ describe("fork/pool", () => {
         now: NOW,
       }).selected?.instanceId,
     ).toBe(lowWeekly.instanceId);
+
+    // 7. Active sessions spread concurrent threads across comfortable accounts without pushing
+    //    work onto low-runway accounts.
+    expect(
+      selectPoolMember({
+        members: [expiringWeekly, freshWeekly, low5h],
+        model: "gemini-4-neon",
+        now: NOW,
+        activeSessionCounts: new Map([[expiringWeekly.instanceId, 1]]),
+      }).selected?.instanceId,
+    ).toBe(freshWeekly.instanceId);
+    expect(
+      selectPoolMember({
+        members: [expiringWeekly, freshWeekly, low5h],
+        model: "gemini-4-neon",
+        now: NOW,
+        activeSessionCounts: new Map([
+          [expiringWeekly.instanceId, 1],
+          [freshWeekly.instanceId, 1],
+        ]),
+      }).selected?.instanceId,
+    ).toBe(expiringWeekly.instanceId);
   });
 
   it("rolls over expired resets during scoring and isolates Argon/Carbon buckets from default Gemini", () => {
