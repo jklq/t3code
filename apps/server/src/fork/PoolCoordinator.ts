@@ -202,6 +202,12 @@ export const layerLimitRecovery: Layer.Layer<
           yield* Effect.gen(function* () {
             const sourceThread = yield* projections.getThread(request.sourceThreadId);
             if (sourceThread.lineage?.relationshipToParent === "subagent") return;
+            if (request.beforeLaunch !== undefined) {
+              yield* request.beforeLaunch.pipe(
+                Effect.timeoutOption("5 seconds"),
+                Effect.ignoreCause,
+              );
+            }
             const commandId = CommandId.make(
               `pool-failover:${request.sourceThreadId}:${request.runOrdinal}:${request.targetMemberInstanceId}`,
             );
@@ -252,11 +258,13 @@ export const layerLimitRecovery: Layer.Layer<
           return found ? [found] : [];
         });
         const cooldowns = yield* poolRegistry.getCooldowns(nowMs);
+        const unhealthyMemberIds = yield* poolRegistry.getUnhealthyMemberIds(nowMs);
         const selection = selectPoolMember({
           members,
           model: sourceThread.modelSelection.model,
           now: nowMs,
           cooldowns,
+          unhealthyMemberIds,
           activeSessionCounts: yield* poolRegistry.getActiveSessionCounts,
         });
         const targetMemberInstanceId =

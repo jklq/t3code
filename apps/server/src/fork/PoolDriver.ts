@@ -1,13 +1,18 @@
+import { type NodeId, PositiveInt, type RunId } from "@t3tools/contracts/baseSchemas";
 import { TextGenerationError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderFailure,
   OrchestrationV2ProviderThread,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   antigravityModelFamily,
+  type AntigravityWarningBanner,
+  classifyAntigravityWarningBanner,
+  classifyPoolMemberFailure,
   exhaustedUsageWindow,
   intersectPoolModels,
   intersectPoolRuntimeModes,
@@ -15,6 +20,7 @@ import {
   POOL_DRIVER_KIND,
   type PoolConfig,
   PoolConfigSchema,
+  type PoolMemberFailureKind,
   selectPoolMember,
 } from "@t3tools/shared/usageLimits";
 import { AcpProviderCapabilities } from "@t3tools/provider-acp/server/capabilities";
@@ -23,6 +29,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -31,6 +38,7 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -38,6 +46,9 @@ import * as Stream from "effect/Stream";
 import * as PoolRuntimeRegistry from "./PoolRuntimeRegistry.ts";
 
 const FALLBACK_COOLDOWN_MS = 5 * 60_000;
+const ACCOUNT_UNHEALTHY_COOLDOWN_MS = 60 * 60_000;
+// Turns that ran productively before hitting a limit reset rapid-failover loop depth.
+const PRODUCTIVE_TURN_RESET_MS = 2 * 60_000;
 
 const DEFAULT_POOL_CAPABILITIES = {
   ...AcpProviderCapabilities,
@@ -254,6 +265,7 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
       const nowMs = yield* Clock.currentTimeMillis;
       const memberSnapshots = yield* readMemberSnapshots;
       const cooldowns = yield* poolRegistry.getCooldowns(nowMs);
+      const unhealthyMemberIds = yield* poolRegistry.getUnhealthyMemberIds(nowMs);
       if (stickyMemberId && memberIds.includes(stickyMemberId)) {
         const stickyInstance = yield* poolRegistry.getMemberInstance(stickyMemberId);
         if (stickyInstance && stickyInstance.enabled) {
@@ -268,6 +280,7 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
         model,
         now: nowMs,
         cooldowns,
+        unhealthyMemberIds,
         activeSessionCounts: yield* poolRegistry.getActiveSessionCounts,
       });
       const candidateId = selection.selected?.instanceId ?? memberIds[0];
@@ -392,7 +405,58 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
         });
 
         let currentModel = openInput.modelSelection.model;
+        let activeTurnContext: {
+          readonly runId: RunId;
+          readonly rootNodeId: NodeId;
+          readonly providerThread: OrchestrationV2ProviderThread;
+          readonly startedAtMs: number;
+        } | null = null;
+        let lastPoolProviderThread: OrchestrationV2ProviderThread | null = null;
+        let lastProviderThreadHadPendingWork = false;
+        let failedOver = false;
+        let completedCleanTurn = false;
+        const turnWarningByTurnId = new Map<string, AntigravityWarningBanner>();
+        const turnLatestOrdinalByTurnId = new Map<string, number>();
         const maxHops = Math.max(memberIds.length, 4);
+
+        const recordMemberFailureState = Effect.fn("PoolAdapter.recordMemberFailureState")(
+          function* (
+            kind: PoolMemberFailureKind,
+            options: {
+              readonly resetAtIso: string | null | undefined;
+              readonly nowMs: number;
+            },
+          ): Effect.fn.Return<{
+            readonly allSnapshots: ReadonlyArray<ServerProvider>;
+            readonly resetAtMs: number | null;
+          }> {
+            const allSnapshots = yield* poolRegistry.getSnapshots;
+            const memberSnapshot = allSnapshots.find((s) => s.instanceId === memberId);
+            if (kind === "usage_limit") {
+              const family = antigravityModelFamily(currentModel) ?? "all";
+              const resetAtMs = resolveMemberResetMs(
+                memberSnapshot,
+                currentModel,
+                options.resetAtIso,
+                options.nowMs,
+              );
+              yield* poolRegistry.recordCooldown({
+                memberInstanceId: memberId,
+                family,
+                resetAtMs,
+              });
+              yield* poolRegistry.refreshMemberInstance(memberId).pipe(Effect.forkDetach);
+              return { allSnapshots, resetAtMs };
+            }
+            yield* poolRegistry.recordUnhealthyMember({
+              memberInstanceId: memberId,
+              untilMs: options.nowMs + ACCOUNT_UNHEALTHY_COOLDOWN_MS,
+              observedUsageCheckedAt: memberSnapshot?.usageLimits?.checkedAt,
+            });
+            yield* poolRegistry.refreshMemberInstance(memberId).pipe(Effect.forkDetach);
+            return { allSnapshots, resetAtMs: null };
+          },
+        );
 
         const wrapEvent = Effect.fn("PoolAdapter.wrapEvent")(function* (
           event: ProviderAdapter.ProviderAdapterEvent,
@@ -410,18 +474,36 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                   },
                 },
               ];
-            case "provider_thread.updated":
+            case "provider_thread.updated": {
+              const rewritten = rewriteProviderThreadForPool(
+                event.providerThread,
+                memberId,
+                currentModel,
+              );
+              if (failedOver) {
+                lastPoolProviderThread = { ...rewritten, pendingBackgroundTasks: [] };
+                lastProviderThreadHadPendingWork = false;
+                return [
+                  {
+                    ...event,
+                    driver: POOL_DRIVER_KIND,
+                    providerThread: lastPoolProviderThread,
+                    pendingBackgroundWork: false,
+                  },
+                ];
+              }
+              lastPoolProviderThread = rewritten;
+              lastProviderThreadHadPendingWork =
+                event.pendingBackgroundWork === true ||
+                (rewritten.pendingBackgroundTasks?.length ?? 0) > 0;
               return [
                 {
                   ...event,
                   driver: POOL_DRIVER_KIND,
-                  providerThread: rewriteProviderThreadForPool(
-                    event.providerThread,
-                    memberId,
-                    currentModel,
-                  ),
+                  providerThread: rewritten,
                 },
               ];
+            }
             case "thread_model_selection.updated":
               return [
                 {
@@ -465,7 +547,45 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                   },
                 },
               ];
-            case "turn_item.updated":
+            case "turn_item.updated": {
+              if (
+                event.turnItem.threadId === openInput.threadId &&
+                event.turnItem.providerTurnId !== null
+              ) {
+                const turnKey = String(event.turnItem.providerTurnId);
+                turnLatestOrdinalByTurnId.set(
+                  turnKey,
+                  Math.max(turnLatestOrdinalByTurnId.get(turnKey) ?? 0, event.turnItem.ordinal),
+                );
+                if (event.turnItem.type === "assistant_message") {
+                  const trimmed = event.turnItem.text.trim();
+                  if (trimmed.length > 0) {
+                    const nowMs = yield* Clock.currentTimeMillis;
+                    const banner = classifyAntigravityWarningBanner(event.turnItem.text, nowMs);
+                    if (banner !== null) {
+                      const previous = turnWarningByTurnId.get(turnKey);
+                      turnWarningByTurnId.set(turnKey, banner);
+                      if (
+                        !event.turnItem.streaming &&
+                        (previous?.kind !== banner.kind ||
+                          (banner.kind === "usage_limit" &&
+                            previous.kind === "usage_limit" &&
+                            banner.resetAtMs !== previous.resetAtMs))
+                      ) {
+                        yield* recordMemberFailureState(banner.kind, {
+                          resetAtIso:
+                            banner.kind === "usage_limit" && banner.resetAtMs !== null
+                              ? DateTime.formatIso(DateTime.makeUnsafe(banner.resetAtMs))
+                              : null,
+                          nowMs,
+                        });
+                      }
+                    } else if (!trimmed.startsWith("⚠")) {
+                      turnWarningByTurnId.delete(turnKey);
+                    }
+                  }
+                }
+              }
               return [
                 {
                   ...event,
@@ -481,31 +601,93 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                     : {}),
                 },
               ];
+            }
             case "turn.terminal": {
-              if (event.status !== "failed" || event.failure.class !== "usage_limit") {
+              const turnKey = String(event.providerTurnId);
+              const trailingBanner = turnWarningByTurnId.get(turnKey) ?? null;
+              turnWarningByTurnId.delete(turnKey);
+              const lastObservedOrdinal = turnLatestOrdinalByTurnId.get(turnKey) ?? 0;
+              turnLatestOrdinalByTurnId.delete(turnKey);
+
+              let failureKind: PoolMemberFailureKind | null = null;
+              let effectiveFailure: OrchestrationV2ProviderFailure | null = null;
+              let effectiveFailureItemOrdinal = PositiveInt.make(
+                Math.max(1, lastObservedOrdinal + 1),
+              );
+
+              if (event.status === "failed") {
+                effectiveFailureItemOrdinal = event.failureItemOrdinal;
+                const classified = classifyPoolMemberFailure(event.failure);
+                if (classified !== null) {
+                  failureKind = classified;
+                  effectiveFailure = event.failure;
+                } else if (trailingBanner !== null) {
+                  failureKind = trailingBanner.kind;
+                  effectiveFailure =
+                    trailingBanner.kind === "usage_limit"
+                      ? makeProviderFailure({
+                          class: "usage_limit",
+                          message: trailingBanner.message,
+                          code: "QUOTA_EXHAUSTED",
+                          retryable: true,
+                          resetAt:
+                            trailingBanner.resetAtMs !== null
+                              ? DateTime.formatIso(DateTime.makeUnsafe(trailingBanner.resetAtMs))
+                              : null,
+                        })
+                      : makeProviderFailure({
+                          class: "permission_error",
+                          message: trailingBanner.message,
+                          code: "VALIDATION_REQUIRED",
+                          retryable: false,
+                        });
+                }
+              } else if (event.status === "completed" && trailingBanner !== null) {
+                failureKind = trailingBanner.kind;
+                effectiveFailure =
+                  trailingBanner.kind === "usage_limit"
+                    ? makeProviderFailure({
+                        class: "usage_limit",
+                        message: trailingBanner.message,
+                        code: "QUOTA_EXHAUSTED",
+                        retryable: true,
+                        resetAt:
+                          trailingBanner.resetAtMs !== null
+                            ? DateTime.formatIso(DateTime.makeUnsafe(trailingBanner.resetAtMs))
+                            : null,
+                      })
+                    : makeProviderFailure({
+                        class: "permission_error",
+                        message: trailingBanner.message,
+                        code: "VALIDATION_REQUIRED",
+                        retryable: false,
+                      });
+              }
+
+              if (failureKind === null || effectiveFailure === null) {
+                if (event.status === "completed") {
+                  completedCleanTurn = true;
+                  yield* poolRegistry.clearUnhealthyMember(memberId);
+                }
                 return [{ ...event, driver: POOL_DRIVER_KIND }];
               }
+
               const nowMs = yield* Clock.currentTimeMillis;
-              const allSnapshots = yield* poolRegistry.getSnapshots;
-              const memberSnapshot = allSnapshots.find((s) => s.instanceId === memberId);
-              const family = antigravityModelFamily(currentModel) ?? "all";
-              const resetAtMs = resolveMemberResetMs(
-                memberSnapshot,
-                currentModel,
-                event.failure.resetAt,
+              const { allSnapshots, resetAtMs } = yield* recordMemberFailureState(failureKind, {
+                resetAtIso: effectiveFailure.resetAt ?? null,
                 nowMs,
-              );
-              yield* poolRegistry.recordCooldown({
-                memberInstanceId: memberId,
-                family,
-                resetAtMs,
               });
-              yield* poolRegistry.refreshMemberInstance(memberId).pipe(Effect.forkDetach);
 
               const memberSnapshots = yield* readMemberSnapshots;
               const cooldowns = yield* poolRegistry.getCooldowns(nowMs);
+              const unhealthyMemberIds = yield* poolRegistry.getUnhealthyMemberIds(nowMs);
               const activeSessionCounts = yield* poolRegistry.getActiveSessionCounts;
-              const chainDepth = yield* poolRegistry.getFailoverDepth(openInput.threadId);
+              const rawChainDepth = yield* poolRegistry.getFailoverDepth(openInput.threadId);
+              const turnWasProductive =
+                completedCleanTurn ||
+                (activeTurnContext !== null &&
+                  nowMs - activeTurnContext.startedAtMs >= PRODUCTIVE_TURN_RESET_MS);
+              const chainDepth = turnWasProductive ? 0 : rawChainDepth;
               const isSubagent = yield* poolRegistry.isSubagentThread(openInput.threadId);
 
               const nextChoice = selectPoolMember({
@@ -513,20 +695,43 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                 model: currentModel,
                 now: nowMs,
                 cooldowns,
+                unhealthyMemberIds,
                 excludeInstanceIds: new Set([memberId]),
                 activeSessionCounts,
               });
 
+              const failedLabel = memberDisplayName(allSnapshots, memberId);
+
               // Delegated subagent threads must fail honestly so the parent wakes and can retry
-              // (picking another account via the recorded cooldown) instead of detaching a top-level thread.
+              // (picking another account via the recorded cooldown/quarantine) instead of detaching a top-level thread.
               if (
                 !isSubagent &&
                 nextChoice.selected !== null &&
                 !nextChoice.allDepleted &&
                 chainDepth < maxHops
               ) {
-                const failedLabel = memberDisplayName(allSnapshots, memberId);
                 const targetLabel = memberDisplayName(allSnapshots, nextChoice.selected.instanceId);
+                const turnContext = activeTurnContext;
+                failedOver = true;
+                // Stop the superseded member session so lingering native subagents and wake loops
+                // cannot race the continuation thread or restart turns on the depleted account.
+                const stopFiber =
+                  turnContext === null
+                    ? null
+                    : yield* memberSession
+                        .interruptTurn({
+                          providerThread: rewriteProviderThreadForMember(
+                            turnContext.providerThread,
+                            memberInstance,
+                          ),
+                          providerTurnId: event.providerTurnId,
+                          requestRuntimeRestart: true,
+                        })
+                        .pipe(
+                          Effect.timeoutOption("5 seconds"),
+                          Effect.ignoreCause,
+                          Effect.forkDetach({ startImmediately: true }),
+                        );
                 yield* poolRegistry.enqueueFailover({
                   sourceThreadId: openInput.threadId,
                   poolInstanceId: instanceId,
@@ -535,25 +740,32 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                   targetMemberLabel: targetLabel,
                   runOrdinal: event.runOrdinal,
                   chainDepth: chainDepth + 1,
+                  ...(stopFiber === null
+                    ? {}
+                    : { beforeLaunch: Fiber.await(stopFiber).pipe(Effect.asVoid) }),
                 });
                 const now = yield* DateTime.now;
                 const noticeId = IdAllocator.derive.turnItemFromProviderItem({
                   driver: POOL_DRIVER_KIND,
                   nativeItemId: `pool-failover:${event.providerTurnId}:${event.runOrdinal}:${nextChoice.selected.instanceId}`,
                 });
+                const noticeMessage =
+                  failureKind === "account_unhealthy"
+                    ? `${failedLabel} requires account verification. Continuing in a new thread with ${targetLabel}.`
+                    : `${failedLabel} reached its usage limit. Continuing in a new thread with ${targetLabel}.`;
                 const noticeEvent: ProviderAdapter.ProviderAdapterEvent = {
                   type: "turn_item.updated",
                   driver: POOL_DRIVER_KIND,
                   turnItem: {
                     id: noticeId,
                     threadId: openInput.threadId,
-                    runId: null,
-                    nodeId: null,
+                    runId: turnContext?.runId ?? null,
+                    nodeId: turnContext?.rootNodeId ?? null,
                     providerThreadId: event.providerThreadId,
                     providerTurnId: event.providerTurnId,
                     nativeItemRef: null,
                     parentItemId: null,
-                    ordinal: event.failureItemOrdinal,
+                    ordinal: effectiveFailureItemOrdinal,
                     status: "completed",
                     title: "Switched pool account",
                     startedAt: now,
@@ -561,9 +773,22 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                     updatedAt: now,
                     type: "system_notice",
                     level: "info",
-                    message: `${failedLabel} reached its usage limit. Continuing in a new thread with ${targetLabel}.`,
+                    message: noticeMessage,
                   },
                 };
+                const clearedProviderThreadEvent: ProviderAdapter.ProviderAdapterEvent | null =
+                  lastPoolProviderThread !== null && lastProviderThreadHadPendingWork
+                    ? {
+                        type: "provider_thread.updated",
+                        driver: POOL_DRIVER_KIND,
+                        providerThread: {
+                          ...lastPoolProviderThread,
+                          pendingBackgroundTasks: [],
+                        },
+                        pendingBackgroundWork: false,
+                      }
+                    : null;
+                lastProviderThreadHadPendingWork = false;
                 const completedTerminal: ProviderAdapter.ProviderAdapterEvent = {
                   type: "turn.terminal",
                   driver: POOL_DRIVER_KIND,
@@ -577,32 +802,87 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                     ? {}
                     : { retainedRuntimeRequestIds: event.retainedRuntimeRequestIds }),
                 };
-                return [noticeEvent, completedTerminal];
+                return clearedProviderThreadEvent === null
+                  ? [noticeEvent, completedTerminal]
+                  : [clearedProviderThreadEvent, noticeEvent, completedTerminal];
               }
 
-              // Every account in the pool is depleted: surface standard usage_limit with
-              // the earliest reset across all pool accounts so auto-continue wakes on it.
+              // Evaluate remaining healthy accounts across the whole pool.
               const allEvaluation = selectPoolMember({
                 members: memberSnapshots,
                 model: currentModel,
                 now: nowMs,
                 cooldowns,
+                unhealthyMemberIds,
               });
-              const earliestResetAt =
-                allEvaluation.earliestResetAt ??
-                event.failure.resetAt ??
-                DateTime.formatIso(DateTime.makeUnsafe(resetAtMs));
-              return [
-                {
-                  ...event,
+              if (failureKind === "usage_limit") {
+                const earliestResetAt =
+                  allEvaluation.earliestResetAt ??
+                  effectiveFailure.resetAt ??
+                  (resetAtMs !== null ? DateTime.formatIso(DateTime.makeUnsafe(resetAtMs)) : null);
+                const failedTerminal: ProviderAdapter.ProviderAdapterEvent = {
+                  type: "turn.terminal",
                   driver: POOL_DRIVER_KIND,
+                  providerThreadId: event.providerThreadId,
+                  providerTurnId: event.providerTurnId,
+                  runOrdinal: event.runOrdinal,
+                  failureItemOrdinal: effectiveFailureItemOrdinal,
+                  status: "failed",
                   failure: {
-                    ...event.failure,
+                    ...effectiveFailure,
                     class: "usage_limit",
                     resetAt: earliestResetAt,
                   },
-                },
-              ];
+                  threadDisposition: event.threadDisposition,
+                  ...(event.retainedRuntimeRequestIds === undefined
+                    ? {}
+                    : { retainedRuntimeRequestIds: event.retainedRuntimeRequestIds }),
+                };
+                return [failedTerminal];
+              }
+
+              // Account-level verification/auth failure with no healthy non-depleted member:
+              // if healthy members exist and are merely waiting on quota reset, surface usage_limit
+              // on their earliest reset so auto-continue wakes on a healthy account.
+              if (!isSubagent && allEvaluation.allDepleted && allEvaluation.earliestResetAt) {
+                const failedTerminal: ProviderAdapter.ProviderAdapterEvent = {
+                  type: "turn.terminal",
+                  driver: POOL_DRIVER_KIND,
+                  providerThreadId: event.providerThreadId,
+                  providerTurnId: event.providerTurnId,
+                  runOrdinal: event.runOrdinal,
+                  failureItemOrdinal: effectiveFailureItemOrdinal,
+                  status: "failed",
+                  failure: makeProviderFailure({
+                    class: "usage_limit",
+                    message: `${failedLabel} requires account verification, and the other pooled accounts have reached their usage limits.`,
+                    code: "QUOTA_EXHAUSTED",
+                    retryable: true,
+                    resetAt: allEvaluation.earliestResetAt,
+                  }),
+                  threadDisposition: event.threadDisposition,
+                  ...(event.retainedRuntimeRequestIds === undefined
+                    ? {}
+                    : { retainedRuntimeRequestIds: event.retainedRuntimeRequestIds }),
+                };
+                return [failedTerminal];
+              }
+
+              const unhealthyTerminal: ProviderAdapter.ProviderAdapterEvent = {
+                type: "turn.terminal",
+                driver: POOL_DRIVER_KIND,
+                providerThreadId: event.providerThreadId,
+                providerTurnId: event.providerTurnId,
+                runOrdinal: event.runOrdinal,
+                failureItemOrdinal: effectiveFailureItemOrdinal,
+                status: "failed",
+                failure: effectiveFailure,
+                threadDisposition: event.threadDisposition,
+                ...(event.retainedRuntimeRequestIds === undefined
+                  ? {}
+                  : { retainedRuntimeRequestIds: event.retainedRuntimeRequestIds }),
+              };
+              return [unhealthyTerminal];
             }
             default:
               return [{ ...event, driver: POOL_DRIVER_KIND }];
@@ -642,18 +922,22 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
           ...(memberSession.hasPendingBackgroundWorkForThread
             ? {
                 hasPendingBackgroundWorkForThread: (providerThread, options) =>
-                  memberSession.hasPendingBackgroundWorkForThread!(
-                    rewriteProviderThreadForMember(providerThread, memberInstance),
-                    options,
-                  ),
+                  failedOver
+                    ? Effect.succeed(false)
+                    : memberSession.hasPendingBackgroundWorkForThread!(
+                        rewriteProviderThreadForMember(providerThread, memberInstance),
+                        options,
+                      ),
               }
             : {}),
           ...(memberSession.owesBackgroundWake
             ? {
                 owesBackgroundWake: (providerThread) =>
-                  memberSession.owesBackgroundWake!(
-                    rewriteProviderThreadForMember(providerThread, memberInstance),
-                  ),
+                  failedOver
+                    ? Effect.succeed(false)
+                    : memberSession.owesBackgroundWake!(
+                        rewriteProviderThreadForMember(providerThread, memberInstance),
+                      ),
               }
             : {}),
           ...(memberSession.getModelContextWindow
@@ -774,19 +1058,34 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                   }),
               }
             : {}),
-          startTurn: (input) => {
+          startTurn: Effect.fn("PoolAdapter.startTurn")(function* (input) {
             currentModel = input.modelSelection.model;
-            return memberSession.startTurn({
+            if (input.message.creationSource !== "provider") {
+              failedOver = false;
+            }
+            activeTurnContext = {
+              runId: input.runId,
+              rootNodeId: input.rootNodeId,
+              providerThread: input.providerThread,
+              startedAtMs: yield* Clock.currentTimeMillis,
+            };
+            return yield* memberSession.startTurn({
               ...input,
               providerThread: rewriteProviderThreadForMember(input.providerThread, memberInstance),
               modelSelection: rewriteModelSelectionToMember(input.modelSelection, memberId),
             });
-          },
+          }),
           ...(memberSession.resumeTurn
             ? {
-                resumeTurn: (input) => {
+                resumeTurn: Effect.fn("PoolAdapter.resumeTurn")(function* (input) {
                   currentModel = input.modelSelection.model;
-                  return memberSession.resumeTurn!({
+                  activeTurnContext = {
+                    runId: input.runId,
+                    rootNodeId: input.rootNodeId,
+                    providerThread: input.providerThread,
+                    startedAtMs: yield* Clock.currentTimeMillis,
+                  };
+                  return yield* memberSession.resumeTurn!({
                     ...input,
                     providerThread: rewriteProviderThreadForMember(
                       input.providerThread,
@@ -794,7 +1093,7 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                     ),
                     modelSelection: rewriteModelSelectionToMember(input.modelSelection, memberId),
                   });
-                },
+                }),
               }
             : {}),
           ...(memberSession.prepareCompaction

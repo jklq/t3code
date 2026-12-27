@@ -378,4 +378,110 @@ describe("PoolCoordinator", () => {
         ]);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
+
+  it.effect(
+    "awaits beforeLaunch before starting a failover continuation and skips unhealthy members during reset recovery",
+    () =>
+      Effect.gen(function* () {
+        const poolInstanceId = ProviderInstanceId.make("pool_main");
+        const brokenId = ProviderInstanceId.make("ag_broken");
+        const laId = ProviderInstanceId.make("ag_la");
+        const sourceThreadId = ThreadId.make("thread-source-ordered");
+        const projectId = ProjectId.make("project-1");
+
+        const sourceThread = {
+          id: sourceThreadId,
+          projectId,
+          title: "Hillclimb",
+          providerInstanceId: poolInstanceId,
+          modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          worktreePath: null,
+          branch: "main",
+        } as unknown as OrchestrationV2AppThread;
+
+        const order: Array<string> = [];
+        const launched = yield* Queue.unbounded<ThreadLaunchService.ThreadLaunchInput>();
+
+        const poolRegistryLayer = PoolRuntimeRegistry.layerMemory;
+        const testLayer = Layer.mergeAll(
+          poolRegistryLayer,
+          PoolCoordinator.layerLimitRecovery.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                poolRegistryLayer,
+                IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThread: () => Effect.succeed(sourceThread),
+                }),
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  autoArmLimitRecovery: () => Effect.succeed({} as never),
+                }),
+                Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+                  launch: (input) =>
+                    Effect.sync(() => {
+                      order.push("launch");
+                    }).pipe(Effect.andThen(Queue.offer(launched, input)), Effect.as({} as never)),
+                }),
+                Layer.mock(ServerSettings.ServerSettingsService)({
+                  getSettings: Effect.succeed({
+                    providerInstances: {
+                      [poolInstanceId]: {
+                        driver: POOL_DRIVER_KIND,
+                        displayName: "Pool",
+                        enabled: true,
+                        config: {
+                          memberDriver: "antigravity",
+                          memberInstanceIds: [brokenId, laId],
+                        },
+                      },
+                    },
+                  } as never),
+                }),
+              ),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
+          const recovery = yield* PoolCoordinator.PoolLimitRecovery;
+
+          yield* poolRegistry.publishSnapshots([
+            makeMemberSnapshot(brokenId, "musematten", 0),
+            makeMemberSnapshot(laId, "LA", 30),
+          ]);
+          yield* poolRegistry.recordUnhealthyMember({
+            memberInstanceId: brokenId,
+            untilMs: Date.parse("2099-01-01T00:00:00.000Z"),
+          });
+
+          yield* poolRegistry.enqueueFailover({
+            sourceThreadId,
+            poolInstanceId,
+            targetMemberInstanceId: laId,
+            failedMemberLabel: "musematten",
+            targetMemberLabel: "LA",
+            runOrdinal: 1,
+            chainDepth: 1,
+            beforeLaunch: Effect.sync(() => {
+              order.push("stop-source");
+            }),
+          });
+          yield* Queue.take(launched);
+          expect(order).toEqual(["stop-source", "launch"]);
+
+          const handled = yield* recovery.tryRecoverPoolThread({
+            threadId: sourceThreadId,
+            runId: RunId.make("run-1"),
+            resetAt: "2099-01-01T02:00:00.000Z",
+          });
+          expect(handled).toBe(true);
+          const recoveryLaunch = yield* Queue.take(launched);
+          const binding = yield* poolRegistry.getThreadBinding(recoveryLaunch.threadId!);
+          expect(binding?.memberInstanceId).toBe(laId);
+        }).pipe(Effect.provide(testLayer));
+      }),
+  );
 });
