@@ -87,6 +87,94 @@ export function poolCooldownKey(
   return `${instanceId}:${family}`;
 }
 
+const RESETS_IN_DURATION = /\bResets in ((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?!\w|\.\d)/;
+const GO_DURATION_PART = /(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)/g;
+const GO_DURATION_UNIT_MS: Record<string, number> = {
+  ns: 1e-6,
+  us: 1e-3,
+  µs: 1e-3,
+  μs: 1e-3,
+  ms: 1,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+};
+const QUOTA_BANNER_PATTERN =
+  /^(?:Individual quota reached|Usage limit reached|Quota exhausted|Rate limit exceeded|You have reached your[^\n]*quota)\b/i;
+const ACCOUNT_UNHEALTHY_BANNER_PATTERN =
+  /^(?:Verification Required|Verify your(?: Google)? account|Authentication required|Please sign in)\b/i;
+const VERIFICATION_MESSAGE_PATTERN =
+  /\b(?:verify your(?: google)? account|verification required)\b/i;
+
+export type AntigravityWarningBanner =
+  | {
+      readonly kind: "usage_limit";
+      readonly message: string;
+      readonly resetAtMs: number | null;
+    }
+  | {
+      readonly kind: "account_unhealthy";
+      readonly message: string;
+    };
+
+export type PoolMemberFailureKind = "usage_limit" | "account_unhealthy";
+
+/**
+ * Classifies standalone `⚠ ...` warning banners that Antigravity emits as plain assistant
+ * messages on wake or background-work turns where no `session/prompt` return check runs.
+ */
+export function classifyAntigravityWarningBanner(
+  text: string,
+  nowMs: number,
+): AntigravityWarningBanner | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("⚠") || trimmed.length > 500 || trimmed.includes("\n\n")) {
+    return null;
+  }
+  const body = trimmed.replace(/^⚠\s*/, "").trim();
+  if (body.length === 0) return null;
+  if (QUOTA_BANNER_PATTERN.test(body)) {
+    const duration = RESETS_IN_DURATION.exec(body)?.[1];
+    let delayMs = 0;
+    if (duration !== undefined) {
+      for (const [, amount, unit] of duration.matchAll(GO_DURATION_PART)) {
+        delayMs += Number(amount) * (GO_DURATION_UNIT_MS[unit!] ?? 0);
+      }
+    }
+    return {
+      kind: "usage_limit",
+      message: body,
+      resetAtMs: delayMs > 0 ? Math.round(nowMs + delayMs) : null,
+    };
+  }
+  if (ACCOUNT_UNHEALTHY_BANNER_PATTERN.test(body)) {
+    return {
+      kind: "account_unhealthy",
+      message: body,
+    };
+  }
+  return null;
+}
+
+export function classifyPoolMemberFailure(failure: {
+  readonly class: string;
+  readonly code?: string | null | undefined;
+  readonly message: string;
+  readonly verificationUrl?: string | null | undefined;
+}): PoolMemberFailureKind | null {
+  if (failure.class === "usage_limit") return "usage_limit";
+  if (failure.class === "auth_error") return "account_unhealthy";
+  if (
+    failure.class === "permission_error" &&
+    (failure.code === "VALIDATION_REQUIRED" ||
+      Boolean(failure.verificationUrl) ||
+      VERIFICATION_MESSAGE_PATTERN.test(failure.message))
+  ) {
+    return "account_unhealthy";
+  }
+  return null;
+}
+
 function matchingAntigravityWindows(
   provider: ServerProvider,
   model: string | undefined,
@@ -267,10 +355,14 @@ export function selectPoolMember(input: {
   readonly now: number;
   readonly cooldowns?: ReadonlyMap<string, number> | undefined;
   readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
+  readonly unhealthyMemberIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly activeSessionCounts?: ReadonlyMap<ProviderInstanceId, number> | undefined;
 }): PoolSelectionResult {
   const eligible = input.members.filter(
-    (member) => isEligiblePoolMember(member) && !input.excludeInstanceIds?.has(member.instanceId),
+    (member) =>
+      isEligiblePoolMember(member) &&
+      !input.excludeInstanceIds?.has(member.instanceId) &&
+      !input.unhealthyMemberIds?.has(member.instanceId),
   );
   if (eligible.length === 0) {
     return {

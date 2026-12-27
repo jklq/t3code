@@ -35,18 +35,28 @@ export interface PoolFailoverRequest {
   readonly targetMemberLabel: string;
   readonly runOrdinal: number;
   readonly chainDepth: number;
+  /** Runs before the continuation thread launches (e.g. to stop the superseded session). */
+  readonly beforeLaunch?: Effect.Effect<void> | undefined;
+}
+
+interface UnhealthyMemberEntry {
+  readonly untilMs: number;
+  readonly quarantinedAtMs: number;
+  readonly observedUsageCheckedAt?: string;
 }
 
 interface PersistedPoolState {
   readonly threadBindings: Record<string, PoolThreadBinding>;
   readonly cooldowns: Record<string, number>;
   readonly failoverDepths: Record<string, number>;
+  readonly unhealthyMembers: Record<string, UnhealthyMemberEntry>;
 }
 
 const EMPTY_STATE: PersistedPoolState = {
   threadBindings: {},
   cooldowns: {},
   failoverDepths: {},
+  unhealthyMembers: {},
 };
 
 const PersistedPoolStateSchema = Schema.Struct({
@@ -60,6 +70,16 @@ const PersistedPoolStateSchema = Schema.Struct({
   ),
   cooldowns: Schema.Record(Schema.String, Schema.Number),
   failoverDepths: Schema.Record(Schema.String, Schema.Number),
+  unhealthyMembers: Schema.optionalKey(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        untilMs: Schema.Number,
+        quarantinedAtMs: Schema.Number,
+        observedUsageCheckedAt: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  ),
 });
 const decodePersistedState = Schema.decodeUnknownOption(
   Schema.fromJsonString(PersistedPoolStateSchema),
@@ -86,10 +106,17 @@ function pruneState(state: PersistedPoolState, nowMs: number): PersistedPoolStat
   for (const [id, depth] of Object.entries(state.failoverDepths)) {
     if (keptIds.has(id) && depth > 0) failoverDepths[id] = depth;
   }
+  const unhealthyMembers: Record<string, UnhealthyMemberEntry> = {};
+  for (const [id, entry] of Object.entries(state.unhealthyMembers)) {
+    if (Number.isFinite(entry.untilMs) && entry.untilMs > nowMs) {
+      unhealthyMembers[id] = entry;
+    }
+  }
   return {
     threadBindings: Object.fromEntries(kept),
     cooldowns,
     failoverDepths,
+    unhealthyMembers,
   };
 }
 
@@ -132,6 +159,13 @@ export interface PoolRuntimeRegistryShape {
     readonly family: AntigravityModelFamily | "all";
     readonly resetAtMs: number;
   }) => Effect.Effect<void>;
+  readonly getUnhealthyMemberIds: (nowMs: number) => Effect.Effect<ReadonlySet<ProviderInstanceId>>;
+  readonly recordUnhealthyMember: (input: {
+    readonly memberInstanceId: ProviderInstanceId;
+    readonly untilMs: number;
+    readonly observedUsageCheckedAt?: string | undefined;
+  }) => Effect.Effect<void>;
+  readonly clearUnhealthyMember: (memberInstanceId: ProviderInstanceId) => Effect.Effect<void>;
   readonly enqueueFailover: (request: PoolFailoverRequest) => Effect.Effect<void>;
   readonly takeFailover: Effect.Effect<PoolFailoverRequest>;
 }
@@ -180,9 +214,35 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
       if (classifier === null) return false;
       return yield* classifier(threadId).pipe(Effect.orElseSucceed(() => false));
     }),
-    publishSnapshots: Effect.fn("PoolRuntimeRegistry.publishSnapshots")(
-      (snapshots: ReadonlyArray<ServerProvider>) => SubscriptionRef.set(snapshotsRef, snapshots),
-    ),
+    publishSnapshots: Effect.fn("PoolRuntimeRegistry.publishSnapshots")(function* (
+      snapshots: ReadonlyArray<ServerProvider>,
+    ) {
+      yield* SubscriptionRef.set(snapshotsRef, snapshots);
+      const current = yield* Ref.get(stateRef);
+      if (Object.keys(current.unhealthyMembers).length === 0) return;
+      const recoveredIds: string[] = [];
+      for (const snapshot of snapshots) {
+        const entry = current.unhealthyMembers[snapshot.instanceId];
+        if (entry === undefined) continue;
+        const limits = snapshot.usageLimits;
+        if (!limits || limits.unavailable || limits.windows.length === 0) continue;
+        const checkedAtMs = Date.parse(limits.checkedAt);
+        if (
+          Number.isFinite(checkedAtMs) &&
+          checkedAtMs > entry.quarantinedAtMs &&
+          (entry.observedUsageCheckedAt === undefined ||
+            limits.checkedAt !== entry.observedUsageCheckedAt)
+        ) {
+          recoveredIds.push(snapshot.instanceId);
+        }
+      }
+      if (recoveredIds.length === 0) return;
+      yield* updateState((state) => {
+        const nextUnhealthy = { ...state.unhealthyMembers };
+        for (const id of recoveredIds) delete nextUnhealthy[id];
+        return { ...state, unhealthyMembers: nextUnhealthy };
+      });
+    }),
     getSnapshots: SubscriptionRef.get(snapshotsRef),
     streamSnapshots: SubscriptionRef.changes(snapshotsRef),
     getMemberInstance: Effect.fn("PoolRuntimeRegistry.getMemberInstance")(function* (
@@ -290,6 +350,52 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
           };
         }),
     ),
+    getUnhealthyMemberIds: Effect.fn("PoolRuntimeRegistry.getUnhealthyMemberIds")((nowMs: number) =>
+      Ref.get(stateRef).pipe(
+        Effect.map((state) => {
+          const active = new Set<ProviderInstanceId>();
+          for (const [id, entry] of Object.entries(state.unhealthyMembers)) {
+            if (entry.untilMs > nowMs) active.add(id as ProviderInstanceId);
+          }
+          return active;
+        }),
+      ),
+    ),
+    recordUnhealthyMember: Effect.fn("PoolRuntimeRegistry.recordUnhealthyMember")(
+      ({
+        memberInstanceId,
+        untilMs,
+        observedUsageCheckedAt,
+      }: {
+        readonly memberInstanceId: ProviderInstanceId;
+        readonly untilMs: number;
+        readonly observedUsageCheckedAt?: string | undefined;
+      }) =>
+        updateState((current, nowMs) => ({
+          ...current,
+          unhealthyMembers: {
+            ...current.unhealthyMembers,
+            [memberInstanceId]: {
+              untilMs: Math.max(untilMs, current.unhealthyMembers[memberInstanceId]?.untilMs ?? 0),
+              quarantinedAtMs: nowMs,
+              ...(observedUsageCheckedAt === undefined ? {} : { observedUsageCheckedAt }),
+            },
+          },
+        })),
+    ),
+    clearUnhealthyMember: Effect.fn("PoolRuntimeRegistry.clearUnhealthyMember")(
+      (memberInstanceId: ProviderInstanceId) =>
+        Effect.gen(function* () {
+          const current = yield* Ref.get(stateRef);
+          if (!(memberInstanceId in current.unhealthyMembers)) return;
+          yield* updateState((state) => {
+            if (!(memberInstanceId in state.unhealthyMembers)) return state;
+            const nextUnhealthy = { ...state.unhealthyMembers };
+            delete nextUnhealthy[memberInstanceId];
+            return { ...state, unhealthyMembers: nextUnhealthy };
+          });
+        }),
+    ),
     enqueueFailover: Effect.fn("PoolRuntimeRegistry.enqueueFailover")(
       (request: PoolFailoverRequest) => Queue.offer(failoverQueue, request).pipe(Effect.asVoid),
     ),
@@ -328,6 +434,7 @@ const makePersistedPoolRuntimeRegistry = Effect.fn("PoolRuntimeRegistry.makePers
         ),
         cooldowns: { ...decoded.value.cooldowns },
         failoverDepths: { ...decoded.value.failoverDepths },
+        unhealthyMembers: { ...decoded.value.unhealthyMembers },
       };
     }
   }

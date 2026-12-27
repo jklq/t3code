@@ -8,6 +8,8 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  classifyAntigravityWarningBanner,
+  classifyPoolMemberFailure,
   computeCombinedPoolWindowMetrics,
   extractBoundPoolMemberFromProviderThreadId,
   findPoolChatWindows,
@@ -699,5 +701,108 @@ describe("fork/pool", () => {
     expect(metrics.segments[1]?.accentColor).toBe("#00ff63");
     expect(metrics.segments[1]?.status).toBe("unavailable");
     expect(metrics.segments[1]?.slotWidthPercent).toBeCloseTo(50, 5);
+  });
+
+  it("classifies Antigravity quota and verification warning banners without false positives", () => {
+    const quota = classifyAntigravityWarningBanner(
+      "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h10m15s.\n",
+      NOW,
+    );
+    expect(quota).toEqual({
+      kind: "usage_limit",
+      message:
+        "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h10m15s.",
+      resetAtMs: NOW + (70 * 60 + 15) * 1_000,
+    });
+
+    const shortQuota = classifyAntigravityWarningBanner(
+      "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 19m16s.",
+      NOW,
+    );
+    expect(shortQuota?.kind).toBe("usage_limit");
+    if (shortQuota?.kind === "usage_limit") {
+      expect(shortQuota.resetAtMs).toBe(NOW + (19 * 60 + 16) * 1_000);
+    }
+
+    expect(classifyAntigravityWarningBanner("\n⚠ Verification Required\n", NOW)).toEqual({
+      kind: "account_unhealthy",
+      message: "Verification Required",
+    });
+
+    // Normal replies discussing quota or partial streaming glyph must not match.
+    expect(
+      classifyAntigravityWarningBanner(
+        "The account hit Individual quota reached earlier, so I switched threads.",
+        NOW,
+      ),
+    ).toBeNull();
+    expect(classifyAntigravityWarningBanner("⚠", NOW)).toBeNull();
+
+    expect(
+      classifyPoolMemberFailure({
+        class: "permission_error",
+        code: "VALIDATION_REQUIRED",
+        message: "Verify your Google account, then retry this turn.",
+      }),
+    ).toBe("account_unhealthy");
+    expect(
+      classifyPoolMemberFailure({
+        class: "auth_error",
+        message: "Sign in again",
+      }),
+    ).toBe("account_unhealthy");
+    expect(
+      classifyPoolMemberFailure({
+        class: "permission_error",
+        message: "File write denied",
+      }),
+    ).toBeNull();
+  });
+
+  it("excludes unhealthy/quarantined members from selection and earliest reset calculation", () => {
+    const albert = makeAntigravityMember("ag_albert", {
+      displayName: "Albert",
+      windows: [
+        {
+          id: "gemini-5h",
+          label: "Gemini · 5-hour",
+          kind: "session",
+          usedPercent: 100,
+          windowDurationMins: 300,
+          resetsAt: iso(NOW + 20 * 60_000),
+        },
+      ],
+    });
+    const broken = makeAntigravityMember("ag_broken", {
+      displayName: "musematten",
+      windows: [
+        {
+          id: "gemini-5h",
+          label: "Gemini · 5-hour",
+          kind: "session",
+          usedPercent: 0,
+          windowDurationMins: 300,
+        },
+      ],
+    });
+
+    const result = selectPoolMember({
+      members: [albert, broken],
+      model: "gemini-4-neon",
+      now: NOW,
+      unhealthyMemberIds: new Set([broken.instanceId]),
+    });
+    expect(result.allDepleted).toBe(true);
+    expect(result.quickestResetMember?.instanceId).toBe(albert.instanceId);
+    expect(result.earliestResetAt).toBe(iso(NOW + 20 * 60_000));
+
+    const allBroken = selectPoolMember({
+      members: [broken],
+      model: "gemini-4-neon",
+      now: NOW,
+      unhealthyMemberIds: new Set([broken.instanceId]),
+    });
+    expect(allBroken.selected).toBeNull();
+    expect(allBroken.allDepleted).toBe(false);
   });
 });

@@ -1,9 +1,12 @@
 import {
+  MessageId,
   NodeId,
   PositiveInt,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  RunAttemptId,
+  RunId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -20,10 +23,12 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
 
 import { PoolDriver } from "./PoolDriver.ts";
@@ -74,9 +79,11 @@ function makeFakeMemberInstance(
   readonly instance: ProviderInstance;
   readonly openedModelSelections: Array<string>;
   readonly resumedThreads: Array<OrchestrationV2ProviderThread>;
+  readonly interruptCalls: Array<ProviderAdapter.ProviderAdapterInterruptInput>;
 } {
   const openedModelSelections: Array<string> = [];
   const resumedThreads: Array<OrchestrationV2ProviderThread> = [];
+  const interruptCalls: Array<ProviderAdapter.ProviderAdapterInterruptInput> = [];
   const driver = snapshot.driver;
   const instanceId = snapshot.instanceId;
   const now = DateTime.makeUnsafe("2026-11-24T01:00:00.000Z");
@@ -143,7 +150,12 @@ function makeFakeMemberInstance(
         },
         startTurn: () => Effect.void,
         steerTurn: () => Effect.void,
-        interruptTurn: () => Effect.void,
+        interruptTurn: (interruptInput) =>
+          Effect.sync(() => {
+            interruptCalls.push(interruptInput);
+          }),
+        hasPendingBackgroundWorkForThread: () => Effect.succeed(true),
+        owesBackgroundWake: () => Effect.succeed(true),
         respondToRuntimeRequest: () => Effect.void,
         readThreadSnapshot: (readInput) =>
           Effect.succeed({
@@ -194,7 +206,7 @@ function makeFakeMemberInstance(
     },
   };
 
-  return { instance, openedModelSelections, resumedThreads };
+  return { instance, openedModelSelections, resumedThreads, interruptCalls };
 }
 
 describe("PoolDriver", () => {
@@ -645,5 +657,503 @@ describe("PoolDriver", () => {
         expect(retryBinding?.memberInstanceId).toBeDefined();
         expect(retryBinding?.memberInstanceId).not.toBe(failedMemberId);
       }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
+  );
+
+  it.effect(
+    "detects silent quota banners on completed wake turns, stamps notice runId, stops the superseded session, and clears background work",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
+          const laSnapshot = makeMemberSnapshot("ag_la", "LA", 10);
+          const mainSnapshot = makeMemberSnapshot("ag_main", "Main", 30);
+
+          const laEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          const mainEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          const la = makeFakeMemberInstance(laSnapshot, laEvents);
+          const main = makeFakeMemberInstance(mainSnapshot, mainEvents);
+
+          const byId = new Map<ProviderInstanceId, ProviderInstance>([
+            [laSnapshot.instanceId, la.instance],
+            [mainSnapshot.instanceId, main.instance],
+          ]);
+
+          yield* poolRegistry.attachHost({
+            getInstance: (id) => Effect.succeed(byId.get(id)),
+            refreshInstance: () => Effect.void,
+          });
+          yield* poolRegistry.publishSnapshots([laSnapshot, mainSnapshot]);
+
+          const poolInstanceId = ProviderInstanceId.make("pool_main");
+          const pool = yield* PoolDriver.create({
+            instanceId: poolInstanceId,
+            displayName: "Pool",
+            accentColor: undefined,
+            environment: [],
+            enabled: true,
+            config: {
+              memberDriver: "antigravity",
+              memberInstanceIds: [laSnapshot.instanceId, mainSnapshot.instanceId],
+            },
+          });
+
+          const threadId = ThreadId.make("thread-wake-quota");
+          const runId = RunId.make("run-wake-5");
+          const rootNodeId = NodeId.make("node-root-5");
+          const session = yield* pool.orchestrationAdapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-wake"),
+            modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: "/tmp" },
+          });
+
+          const providerThread = yield* session.ensureThread({
+            threadId,
+            modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: "/tmp" },
+          });
+          yield* session.startTurn({
+            appThread: {} as never,
+            threadId,
+            runId,
+            runOrdinal: 5,
+            providerTurnOrdinal: 2,
+            attemptId: RunAttemptId.make("attempt-5"),
+            rootNodeId,
+            providerThread,
+            message: {
+              messageId: MessageId.make("msg-5"),
+              text: "Background task completed.",
+              attachments: [],
+              createdBy: "agent",
+              creationSource: "provider",
+            },
+            modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: "/tmp" },
+          });
+
+          const now = yield* DateTime.now;
+          const turnId = ProviderTurnId.make("turn-wake-2");
+          // Antigravity emits pending background work, then a silent quota banner, then completes.
+          yield* Queue.offer(laEvents, {
+            type: "provider_thread.updated",
+            driver: laSnapshot.driver,
+            providerThread: {
+              ...providerThread,
+              driver: laSnapshot.driver,
+              providerInstanceId: laSnapshot.instanceId,
+              pendingBackgroundTasks: [
+                {
+                  taskId: "sub-1",
+                  kind: "subagent",
+                  description: "Kitchen Wave 3",
+                },
+              ],
+            },
+            pendingBackgroundWork: true,
+          });
+          yield* Queue.offer(laEvents, {
+            type: "turn_item.updated",
+            driver: laSnapshot.driver,
+            turnItem: {
+              id: TurnItemId.make("item-quota-1"),
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerThreadId: providerThread.id,
+              providerTurnId: turnId,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: PositiveInt.make(4),
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "assistant_message",
+              messageId: MessageId.make("m-quota-1"),
+              text: "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h10m15s.\n",
+              streaming: false,
+            },
+          });
+
+          // Drain the first two events and confirm cooldown was recorded immediately on the banner.
+          yield* session.events.pipe(Stream.take(2), Stream.runCollect);
+          const nowMs = yield* Clock.currentTimeMillis;
+          const cooldowns = yield* poolRegistry.getCooldowns(nowMs);
+          expect(cooldowns.get(`${laSnapshot.instanceId}:gemini`)).toBeGreaterThan(
+            nowMs + 70 * 60_000,
+          );
+
+          // Now the wake turn finishes as "completed" without an explicit failure.
+          yield* Queue.offer(laEvents, {
+            type: "turn.terminal",
+            driver: laSnapshot.driver,
+            providerThreadId: providerThread.id,
+            providerTurnId: turnId,
+            runOrdinal: PositiveInt.make(5),
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+
+          // Pool emits cleared provider_thread.updated, notice with runId/nodeId, and completed terminal.
+          const emitted = yield* session.events.pipe(Stream.take(3), Stream.runCollect);
+          expect(emitted[0]?.type).toBe("provider_thread.updated");
+          if (emitted[0]?.type === "provider_thread.updated") {
+            expect(emitted[0].pendingBackgroundWork).toBe(false);
+            expect(emitted[0].providerThread.pendingBackgroundTasks).toEqual([]);
+          }
+          expect(emitted[1]?.type).toBe("turn_item.updated");
+          if (
+            emitted[1]?.type === "turn_item.updated" &&
+            emitted[1].turnItem.type === "system_notice"
+          ) {
+            expect(emitted[1].turnItem.runId).toBe(runId);
+            expect(emitted[1].turnItem.nodeId).toBe(rootNodeId);
+            expect(emitted[1].turnItem.message).toContain("LA reached its usage limit");
+            expect(emitted[1].turnItem.message).toContain("Main");
+          } else {
+            throw new Error("Expected system_notice turn_item.updated");
+          }
+          expect(emitted[2]?.type).toBe("turn.terminal");
+          if (emitted[2]?.type === "turn.terminal") {
+            expect(emitted[2].status).toBe("completed");
+          }
+
+          const failover = yield* poolRegistry.takeFailover;
+          expect(failover.targetMemberInstanceId).toBe(mainSnapshot.instanceId);
+          expect(failover.beforeLaunch).toBeDefined();
+          yield* failover.beforeLaunch!;
+
+          // Superseded session was interrupted with requestRuntimeRestart: true and no longer owes wakes.
+          expect(la.interruptCalls).toHaveLength(1);
+          expect(la.interruptCalls[0]?.requestRuntimeRestart).toBe(true);
+          expect(la.interruptCalls[0]?.providerTurnId).toBe(turnId);
+          expect(yield* session.hasPendingBackgroundWorkForThread!(providerThread)).toBe(false);
+          expect(yield* session.owesBackgroundWake!(providerThread)).toBe(false);
+        }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
+      ),
+  );
+
+  it.effect(
+    "converts silent quota banner to failed usage_limit with earliest reset when all healthy accounts are depleted",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
+          const nowMs = yield* Clock.currentTimeMillis;
+          const mainSnapshot = makeMemberSnapshot("ag_main", "Main", 40);
+          const albertSnapshot = makeMemberSnapshot(
+            "ag_albert",
+            "Albert",
+            100,
+            DateTime.formatIso(DateTime.makeUnsafe(nowMs + 45 * 60_000)),
+          );
+
+          const mainEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          const albertEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          const main = makeFakeMemberInstance(mainSnapshot, mainEvents);
+          const albert = makeFakeMemberInstance(albertSnapshot, albertEvents);
+          const byId = new Map<ProviderInstanceId, ProviderInstance>([
+            [mainSnapshot.instanceId, main.instance],
+            [albertSnapshot.instanceId, albert.instance],
+          ]);
+
+          yield* poolRegistry.attachHost({
+            getInstance: (id) => Effect.succeed(byId.get(id)),
+            refreshInstance: () => Effect.void,
+          });
+          yield* poolRegistry.publishSnapshots([mainSnapshot, albertSnapshot]);
+
+          const poolInstanceId = ProviderInstanceId.make("pool_main");
+          const pool = yield* PoolDriver.create({
+            instanceId: poolInstanceId,
+            displayName: "Pool",
+            accentColor: undefined,
+            environment: [],
+            enabled: true,
+            config: {
+              memberDriver: "antigravity",
+              memberInstanceIds: [mainSnapshot.instanceId, albertSnapshot.instanceId],
+            },
+          });
+
+          const threadId = ThreadId.make("thread-all-depleted-banner");
+          const session = yield* pool.orchestrationAdapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-dep"),
+            modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: "/tmp" },
+          });
+
+          const now = yield* DateTime.now;
+          const turnId = ProviderTurnId.make("turn-dep-1");
+          yield* Queue.offer(mainEvents, {
+            type: "turn_item.updated",
+            driver: mainSnapshot.driver,
+            turnItem: {
+              id: TurnItemId.make("item-dep-banner"),
+              threadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: ProviderThreadId.make("pt-1"),
+              providerTurnId: turnId,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: PositiveInt.make(3),
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "assistant_message",
+              messageId: MessageId.make("m-dep"),
+              text: "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 19m16s.\n",
+              streaming: false,
+            },
+          });
+          yield* Queue.offer(mainEvents, {
+            type: "turn.terminal",
+            driver: mainSnapshot.driver,
+            providerThreadId: ProviderThreadId.make("pt-1"),
+            providerTurnId: turnId,
+            runOrdinal: PositiveInt.make(3),
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+
+          const emitted = yield* session.events.pipe(Stream.take(2), Stream.runCollect);
+          const terminal = emitted[1];
+          expect(terminal?.type).toBe("turn.terminal");
+          if (terminal?.type === "turn.terminal" && terminal.status === "failed") {
+            expect(terminal.failure.class).toBe("usage_limit");
+            expect(terminal.failure.resetAt).toBe(
+              DateTime.formatIso(DateTime.makeUnsafe(nowMs + (19 * 60 + 16) * 1_000)),
+            );
+          } else {
+            throw new Error("Expected failed usage_limit terminal event");
+          }
+        }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
+      ),
+  );
+
+  it.effect(
+    "quarantines Verification Required accounts, fails over to a healthy member, and clears quarantine on fresh usage probe",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
+          const brokenSnapshot = makeMemberSnapshot("ag_broken", "musematten", 0);
+          const mainSnapshot = makeMemberSnapshot("ag_main", "Main", 40);
+
+          const brokenEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          const mainEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          const broken = makeFakeMemberInstance(brokenSnapshot, brokenEvents);
+          const main = makeFakeMemberInstance(mainSnapshot, mainEvents);
+          const byId = new Map<ProviderInstanceId, ProviderInstance>([
+            [brokenSnapshot.instanceId, broken.instance],
+            [mainSnapshot.instanceId, main.instance],
+          ]);
+
+          yield* poolRegistry.attachHost({
+            getInstance: (id) => Effect.succeed(byId.get(id)),
+            refreshInstance: () => Effect.void,
+          });
+          yield* poolRegistry.publishSnapshots([brokenSnapshot, mainSnapshot]);
+
+          const poolInstanceId = ProviderInstanceId.make("pool_main");
+          const pool = yield* PoolDriver.create({
+            instanceId: poolInstanceId,
+            displayName: "Pool",
+            accentColor: undefined,
+            environment: [],
+            enabled: true,
+            config: {
+              memberDriver: "antigravity",
+              memberInstanceIds: [brokenSnapshot.instanceId, mainSnapshot.instanceId],
+            },
+          });
+
+          const threadId = ThreadId.make("thread-verify-1");
+          const session = yield* pool.orchestrationAdapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-ver"),
+            modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: "/tmp" },
+          });
+
+          // Pool picked musematten first (0% used); musematten fails with VALIDATION_REQUIRED.
+          expect(broken.openedModelSelections).toHaveLength(1);
+          yield* Queue.offer(brokenEvents, {
+            type: "turn.terminal",
+            driver: brokenSnapshot.driver,
+            providerThreadId: ProviderThreadId.make("pt-1"),
+            providerTurnId: ProviderTurnId.make("turn-1"),
+            runOrdinal: PositiveInt.make(1),
+            failureItemOrdinal: PositiveInt.make(2),
+            status: "failed",
+            failure: makeProviderFailure({
+              class: "permission_error",
+              code: "VALIDATION_REQUIRED",
+              message: "Verify your Google account, then retry this turn.",
+              retryable: false,
+            }),
+            threadDisposition: "reusable",
+          });
+
+          const emitted = yield* session.events.pipe(Stream.take(2), Stream.runCollect);
+          expect(emitted[0]?.type).toBe("turn_item.updated");
+          if (
+            emitted[0]?.type === "turn_item.updated" &&
+            emitted[0].turnItem.type === "system_notice"
+          ) {
+            expect(emitted[0].turnItem.message).toContain(
+              "musematten requires account verification",
+            );
+            expect(emitted[0].turnItem.message).toContain("Main");
+          }
+          expect(emitted[1]?.type).toBe("turn.terminal");
+          if (emitted[1]?.type === "turn.terminal") {
+            expect(emitted[1].status).toBe("completed");
+          }
+
+          const failover = yield* poolRegistry.takeFailover;
+          expect(failover.targetMemberInstanceId).toBe(mainSnapshot.instanceId);
+
+          // A subsequent new thread skips quarantined musematten and picks Main.
+          const nowMs = yield* Clock.currentTimeMillis;
+          expect(
+            (yield* poolRegistry.getUnhealthyMemberIds(nowMs)).has(brokenSnapshot.instanceId),
+          ).toBe(true);
+          yield* pool.orchestrationAdapter.openSession({
+            threadId: ThreadId.make("thread-verify-2"),
+            providerSessionId: ProviderSessionId.make("ps-ver-2"),
+            modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: "/tmp" },
+          });
+          expect(main.openedModelSelections).toHaveLength(1);
+
+          // Publishing a fresh successful usage probe after quarantine clears the unhealthy state.
+          yield* TestClock.adjust("1 minute");
+          const recoveredAt = DateTime.formatIso(yield* DateTime.now);
+          yield* poolRegistry.publishSnapshots([
+            {
+              ...brokenSnapshot,
+              usageLimits: {
+                checkedAt: recoveredAt,
+                windows: brokenSnapshot.usageLimits!.windows,
+              },
+            },
+            mainSnapshot,
+          ]);
+          const afterMs = yield* Clock.currentTimeMillis;
+          expect(
+            (yield* poolRegistry.getUnhealthyMemberIds(afterMs)).has(brokenSnapshot.instanceId),
+          ).toBe(false);
+        }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
+      ),
+  );
+
+  it.effect(
+    "resets failover depth after a productive turn so long-running threads keep rotating across accounts",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
+          const laSnapshot = makeMemberSnapshot("ag_la", "LA", 10);
+          const mainSnapshot = makeMemberSnapshot("ag_main", "Main", 30);
+          const laEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          const mainEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          const la = makeFakeMemberInstance(laSnapshot, laEvents);
+          const main = makeFakeMemberInstance(mainSnapshot, mainEvents);
+          const byId = new Map<ProviderInstanceId, ProviderInstance>([
+            [laSnapshot.instanceId, la.instance],
+            [mainSnapshot.instanceId, main.instance],
+          ]);
+
+          yield* poolRegistry.attachHost({
+            getInstance: (id) => Effect.succeed(byId.get(id)),
+            refreshInstance: () => Effect.void,
+          });
+          yield* poolRegistry.publishSnapshots([laSnapshot, mainSnapshot]);
+
+          const poolInstanceId = ProviderInstanceId.make("pool_main");
+          const pool = yield* PoolDriver.create({
+            instanceId: poolInstanceId,
+            displayName: "Pool",
+            accentColor: undefined,
+            environment: [],
+            enabled: true,
+            config: {
+              memberDriver: "antigravity",
+              memberInstanceIds: [laSnapshot.instanceId, mainSnapshot.instanceId],
+            },
+          });
+
+          const threadId = ThreadId.make("thread-overnight-hop4");
+          // Already at maxHops (4) from prior hops.
+          yield* poolRegistry.setFailoverDepth(threadId, 4);
+
+          const session = yield* pool.orchestrationAdapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-long"),
+            modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: "/tmp" },
+          });
+          const providerThread = yield* session.ensureThread({
+            threadId,
+            modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: "/tmp" },
+          });
+          yield* session.startTurn({
+            appThread: {} as never,
+            threadId,
+            runId: RunId.make("run-long-1"),
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-long-1"),
+            rootNodeId: NodeId.make("node-long-1"),
+            providerThread,
+            message: {
+              messageId: MessageId.make("msg-long-1"),
+              text: "Continue hillclimbing",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: "/tmp" },
+          });
+
+          // Turn runs productively for 5 minutes before hitting quota.
+          yield* TestClock.adjust("5 minutes");
+          yield* Queue.offer(laEvents, {
+            type: "turn.terminal",
+            driver: laSnapshot.driver,
+            providerThreadId: providerThread.id,
+            providerTurnId: ProviderTurnId.make("turn-long-1"),
+            runOrdinal: PositiveInt.make(1),
+            failureItemOrdinal: PositiveInt.make(1),
+            status: "failed",
+            failure: makeProviderFailure({
+              class: "usage_limit",
+              message: "Quota exhausted",
+              resetAt: "2099-01-01T05:00:00.000Z",
+            }),
+            threadDisposition: "reusable",
+          });
+
+          const emitted = yield* session.events.pipe(Stream.take(2), Stream.runCollect);
+          expect(emitted[1]?.type).toBe("turn.terminal");
+          if (emitted[1]?.type === "turn.terminal") {
+            expect(emitted[1].status).toBe("completed");
+          }
+          const failover = yield* poolRegistry.takeFailover;
+          expect(failover.targetMemberInstanceId).toBe(mainSnapshot.instanceId);
+          expect(failover.chainDepth).toBe(1);
+        }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
+      ),
   );
 });
