@@ -3,7 +3,11 @@ import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
-import { type AntigravityModelFamily, poolCooldownKey } from "@t3tools/shared/usageLimits";
+import {
+  type AntigravityModelFamily,
+  poolCooldownKey,
+  usageDisprovesPoolCooldown,
+} from "@t3tools/shared/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -46,6 +50,8 @@ interface UnhealthyMemberEntry {
 interface PersistedPoolState {
   readonly threadBindings: Record<string, PoolThreadBinding>;
   readonly cooldowns: Record<string, number>;
+  /** When each cooldown's latest quota error arrived. */
+  readonly cooldownsRecordedAt: Record<string, number>;
   readonly failoverDepths: Record<string, number>;
   readonly unhealthyMembers: Record<string, UnhealthyMemberEntry>;
 }
@@ -53,6 +59,7 @@ interface PersistedPoolState {
 const EMPTY_STATE: PersistedPoolState = {
   threadBindings: {},
   cooldowns: {},
+  cooldownsRecordedAt: {},
   failoverDepths: {},
   unhealthyMembers: {},
 };
@@ -68,6 +75,7 @@ const PersistedPoolStateSchema = Schema.Struct({
     }),
   ),
   cooldowns: Schema.Record(Schema.String, Schema.Number),
+  cooldownsRecordedAt: Schema.optionalKey(Schema.Record(Schema.String, Schema.Number)),
   failoverDepths: Schema.Record(Schema.String, Schema.Number),
   unhealthyMembers: Schema.optionalKey(
     Schema.Record(
@@ -85,12 +93,16 @@ const decodePersistedState = Schema.decodeUnknownOption(
 );
 
 const MAX_PERSISTED_BINDINGS = 512;
+// Usage read sooner than this after a quota error may not include it yet.
+const COOLDOWN_USAGE_LAG_MS = 5 * 60_000;
 
 function pruneState(state: PersistedPoolState, nowMs: number): PersistedPoolState {
   const cooldowns: Record<string, number> = {};
+  const cooldownsRecordedAt: Record<string, number> = {};
   for (const [key, until] of Object.entries(state.cooldowns)) {
     if (Number.isFinite(until) && until > nowMs) {
       cooldowns[key] = until;
+      cooldownsRecordedAt[key] = state.cooldownsRecordedAt[key] ?? 0;
     }
   }
   const entries = Object.entries(state.threadBindings);
@@ -114,6 +126,7 @@ function pruneState(state: PersistedPoolState, nowMs: number): PersistedPoolStat
   return {
     threadBindings: Object.fromEntries(kept),
     cooldowns,
+    cooldownsRecordedAt,
     failoverDepths,
     unhealthyMembers,
   };
@@ -219,6 +232,23 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
     ) {
       yield* SubscriptionRef.set(snapshotsRef, snapshots);
       const current = yield* Ref.get(stateRef);
+      const disproved = Object.keys(current.cooldowns).filter((key) =>
+        snapshots.some(
+          (snapshot) =>
+            key.startsWith(`${snapshot.instanceId}:`) &&
+            Date.parse(snapshot.usageLimits?.checkedAt ?? "") >=
+              (current.cooldownsRecordedAt[key] ?? 0) + COOLDOWN_USAGE_LAG_MS &&
+            usageDisprovesPoolCooldown(snapshot, key),
+        ),
+      );
+      if (disproved.length > 0) {
+        yield* updateState((state) => ({
+          ...state,
+          cooldowns: Object.fromEntries(
+            Object.entries(state.cooldowns).filter(([key]) => !disproved.includes(key)),
+          ),
+        }));
+      }
       if (Object.keys(current.unhealthyMembers).length === 0) return;
       const recoveredIds: string[] = [];
       for (const snapshot of snapshots) {
@@ -347,13 +377,13 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
         readonly family: AntigravityModelFamily | "all";
         readonly resetAtMs: number;
       }) =>
-        updateState((current) => {
+        updateState((current, nowMs) => {
           const key = poolCooldownKey(memberInstanceId, family);
-          const existing = current.cooldowns[key] ?? 0;
-          if (resetAtMs <= existing) return current;
+          const until = Math.max(resetAtMs, current.cooldowns[key] ?? 0);
           return {
             ...current,
-            cooldowns: { ...current.cooldowns, [key]: resetAtMs },
+            cooldowns: { ...current.cooldowns, [key]: until },
+            cooldownsRecordedAt: { ...current.cooldownsRecordedAt, [key]: nowMs },
           };
         }),
     ),
@@ -441,6 +471,7 @@ const makePersistedPoolRuntimeRegistry = Effect.fn("PoolRuntimeRegistry.makePers
           ]),
         ),
         cooldowns: { ...decoded.value.cooldowns },
+        cooldownsRecordedAt: { ...decoded.value.cooldownsRecordedAt },
         failoverDepths: { ...decoded.value.failoverDepths },
         unhealthyMembers: { ...decoded.value.unhealthyMembers },
       };

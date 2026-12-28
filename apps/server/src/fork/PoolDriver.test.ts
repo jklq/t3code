@@ -243,6 +243,37 @@ const startTestTurn = (
   });
 
 describe("PoolDriver", () => {
+  it.effect("lifts a cooldown once a later usage reading shows the account has quota again", () =>
+    Effect.gen(function* () {
+      const registry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
+      yield* TestClock.setTime(Date.parse("2026-11-24T01:00:00.000Z"));
+      const refilled = makeMemberSnapshot("ag_refilled", "Refilled", 0);
+      const empty = makeMemberSnapshot("ag_empty", "Empty", 100);
+      for (const { instanceId } of [refilled, empty]) {
+        yield* registry.recordCooldown({
+          memberInstanceId: instanceId,
+          family: "gemini",
+          resetAtMs: Date.parse("2026-11-24T06:00:00.000Z"),
+        });
+      }
+      const publishReading = Effect.gen(function* () {
+        const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        yield* registry.publishSnapshots(
+          [refilled, empty].map((snapshot) => ({
+            ...snapshot,
+            usageLimits: { ...snapshot.usageLimits!, checkedAt },
+          })),
+        );
+        const cooldowns = yield* registry.getCooldowns(yield* Clock.currentTimeMillis);
+        return [...cooldowns.keys()];
+      });
+      // Right after the error, usage may not include the turn that hit the limit yet.
+      expect(yield* publishReading).toEqual(["ag_refilled:gemini", "ag_empty:gemini"]);
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* publishReading).toEqual(["ag_empty:gemini"]);
+    }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
+  );
+
   it.effect(
     "picks the least-limited member, stamps nativeMetadata, and fails over automatically when another member is available",
     () =>
