@@ -87,6 +87,26 @@ export function poolCooldownKey(
   return `${instanceId}:${family}`;
 }
 
+/** Usage is reported a little late, so a reading near the limit does not disprove a quota error. */
+const COOLDOWN_DISPROVED_BELOW_PERCENT = 90;
+
+/** Whether an account reports quota left for the family that a cooldown key blocks. */
+export function usageDisprovesPoolCooldown(provider: ServerProvider, cooldownKey: string): boolean {
+  const limits = provider.usageLimits;
+  if (!limits || limits.unavailable) return false;
+  const windows = limits.windows.filter(
+    ({ id }) =>
+      cooldownKey === poolCooldownKey(provider.instanceId, "all") ||
+      (cooldownKey === poolCooldownKey(provider.instanceId, "gemini")
+        ? !id.startsWith("3p-")
+        : id.startsWith("3p-")),
+  );
+  return (
+    windows.length > 0 &&
+    windows.every(({ usedPercent }) => (usedPercent ?? 100) < COOLDOWN_DISPROVED_BELOW_PERCENT)
+  );
+}
+
 const RESETS_IN_DURATION = /\bResets in ((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?!\w|\.\d)/;
 const GO_DURATION_PART = /(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)/g;
 const GO_DURATION_UNIT_MS: Record<string, number> = {
