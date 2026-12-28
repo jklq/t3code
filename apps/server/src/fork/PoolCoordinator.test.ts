@@ -1,11 +1,13 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- Fork unit tests stub orchestration and provider services to exercise PoolCoordinator in isolation
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { it } from "@effect/vitest";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { POOL_DRIVER_KIND } from "@t3tools/shared/usageLimits";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -16,7 +18,6 @@ import { describe, expect } from "vite-plus/test";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -60,125 +61,7 @@ function makeMemberSnapshot(
 }
 
 describe("PoolCoordinator", () => {
-  it.effect(
-    "launches a continuation thread for immediate failover and reset-time pool recovery",
-    () =>
-      Effect.gen(function* () {
-        const poolInstanceId = ProviderInstanceId.make("pool_main");
-        const albertId = ProviderInstanceId.make("ag_albert");
-        const laId = ProviderInstanceId.make("ag_la");
-        const sourceThreadId = ThreadId.make("thread-source-1");
-        const projectId = ProjectId.make("project-1");
-
-        const sourceThread = {
-          id: sourceThreadId,
-          projectId,
-          title: "Ship Pool Provider",
-          providerInstanceId: poolInstanceId,
-          modelSelection: {
-            instanceId: poolInstanceId,
-            model: "gemini-4-neon",
-            options: { effort: "high" },
-          },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          worktreePath: "/tmp/wt-pool",
-          branch: "feat/pool",
-        } as unknown as OrchestrationV2AppThread;
-
-        const launched = yield* Queue.unbounded<ThreadLaunchService.ThreadLaunchInput>();
-        const disarmed = yield* Queue.unbounded<ThreadId>();
-
-        const poolRegistryLayer = PoolRuntimeRegistry.layerMemory;
-        const testLayer = Layer.mergeAll(
-          poolRegistryLayer,
-          PoolCoordinator.layerLimitRecovery.pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                poolRegistryLayer,
-                IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
-                Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                  getThread: () => Effect.succeed(sourceThread),
-                }),
-                Layer.mock(Orchestrator.OrchestratorV2)({
-                  autoArmLimitRecovery: (input) =>
-                    Queue.offer(disarmed, input.threadId).pipe(Effect.as({} as never)),
-                }),
-                Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-                  launch: (input) => Queue.offer(launched, input).pipe(Effect.as({} as never)),
-                }),
-                Layer.mock(ServerSettings.ServerSettingsService)({
-                  getSettings: Effect.succeed({
-                    providerInstances: {
-                      [poolInstanceId]: {
-                        driver: POOL_DRIVER_KIND,
-                        displayName: "Pool",
-                        enabled: true,
-                        config: {
-                          memberDriver: "antigravity",
-                          memberInstanceIds: [albertId, laId],
-                        },
-                      },
-                    },
-                  } as never),
-                }),
-              ),
-            ),
-          ),
-        );
-
-        yield* Effect.gen(function* () {
-          const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
-          const recovery = yield* PoolCoordinator.PoolLimitRecovery;
-
-          yield* poolRegistry.publishSnapshots([
-            makeMemberSnapshot(albertId, "Albert", 80),
-            makeMemberSnapshot(laId, "LA", 10),
-          ]);
-
-          // 1. Immediate failover queue launches a new thread bound to LA with exact continuation prompt.
-          yield* poolRegistry.enqueueFailover({
-            sourceThreadId,
-            poolInstanceId,
-            targetMemberInstanceId: laId,
-            failedMemberLabel: "Albert",
-            targetMemberLabel: "LA",
-            runOrdinal: 1,
-            chainDepth: 1,
-          });
-          const failoverLaunch = yield* Queue.take(launched);
-          expect(failoverLaunch.initialMessage?.text).toBe(`Continue thread id ${sourceThreadId}`);
-          expect(failoverLaunch.modelSelection).toEqual(sourceThread.modelSelection);
-          expect(failoverLaunch.workspaceStrategy).toEqual({
-            type: "existing_worktree",
-            worktreePath: "/tmp/wt-pool",
-            branch: "feat/pool",
-          });
-          const failoverThreadId = failoverLaunch.threadId;
-          expect(failoverThreadId).toBeDefined();
-          const binding = yield* poolRegistry.getThreadBinding(failoverThreadId!);
-          expect(binding?.memberInstanceId).toBe(laId);
-          expect(yield* poolRegistry.getFailoverDepth(failoverThreadId!)).toBe(1);
-
-          // 2. Reset-time recovery opens a new thread on the least-limited member and disarms the source thread.
-          const handled = yield* recovery.tryRecoverPoolThread({
-            threadId: sourceThreadId,
-            runId: RunId.make("run-1"),
-            resetAt: "2099-01-01T02:00:00.000Z",
-          });
-          expect(handled).toBe(true);
-
-          const recoveryLaunch = yield* Queue.take(launched);
-          expect(recoveryLaunch.initialMessage?.text).toBe(`Continue thread id ${sourceThreadId}`);
-          expect(recoveryLaunch.threadId).toBeDefined();
-          const recoveryBinding = yield* poolRegistry.getThreadBinding(recoveryLaunch.threadId!);
-          expect(recoveryBinding?.memberInstanceId).toBe(laId);
-          expect(yield* Queue.take(disarmed)).toBe(sourceThreadId);
-        }).pipe(Effect.provide(testLayer));
-      }),
-  );
-
-  it.effect("classifies subagent threads and declines top-level limit recovery for them", () =>
+  it.effect("classifies subagent threads", () =>
     Effect.gen(function* () {
       const poolInstanceId = ProviderInstanceId.make("pool_main");
       const albertId = ProviderInstanceId.make("ag_albert");
@@ -214,7 +97,6 @@ describe("PoolCoordinator", () => {
         [subagentThreadId, makeThread(subagentThreadId, "subagent")],
         [rootThreadId, makeThread(rootThreadId, null)],
       ]);
-      const launched = yield* Queue.unbounded<ThreadLaunchService.ThreadLaunchInput>();
 
       const poolRegistryLayer = PoolRuntimeRegistry.layerMemory;
       const testLayer = Layer.mergeAll(
@@ -223,16 +105,10 @@ describe("PoolCoordinator", () => {
           Layer.provide(
             Layer.mergeAll(
               poolRegistryLayer,
-              IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThread: (id) => Effect.succeed(threads.get(id)!),
               }),
-              Layer.mock(Orchestrator.OrchestratorV2)({
-                autoArmLimitRecovery: () => Effect.succeed({} as never),
-              }),
-              Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-                launch: (input) => Queue.offer(launched, input).pipe(Effect.as({} as never)),
-              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({}),
               Layer.mock(ServerSettings.ServerSettingsService)({
                 getSettings: Effect.succeed({
                   providerInstances: {
@@ -255,18 +131,9 @@ describe("PoolCoordinator", () => {
 
       yield* Effect.gen(function* () {
         const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
-        const recovery = yield* PoolCoordinator.PoolLimitRecovery;
 
         expect(yield* poolRegistry.isSubagentThread(subagentThreadId)).toBe(true);
         expect(yield* poolRegistry.isSubagentThread(rootThreadId)).toBe(false);
-
-        const handled = yield* recovery.tryRecoverPoolThread({
-          threadId: subagentThreadId,
-          runId: RunId.make("run-sub-1"),
-          resetAt: "2099-01-01T02:00:00.000Z",
-        });
-        expect(handled).toBe(false);
-        expect(yield* Queue.size(launched)).toBe(0);
       }).pipe(Effect.provide(testLayer));
     }),
   );
@@ -379,109 +246,109 @@ describe("PoolCoordinator", () => {
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 
-  it.effect(
-    "awaits beforeLaunch before starting a failover continuation and skips unhealthy members during reset recovery",
-    () =>
-      Effect.gen(function* () {
-        const poolInstanceId = ProviderInstanceId.make("pool_main");
-        const brokenId = ProviderInstanceId.make("ag_broken");
-        const laId = ProviderInstanceId.make("ag_la");
-        const sourceThreadId = ThreadId.make("thread-source-ordered");
-        const projectId = ProjectId.make("project-1");
+  it.effect("continues a failed-over thread in place once its old session stopped", () =>
+    Effect.gen(function* () {
+      const poolInstanceId = ProviderInstanceId.make("pool_main");
+      const laId = ProviderInstanceId.make("ag_la");
+      const albertId = ProviderInstanceId.make("ag_albert");
+      const threadId = ThreadId.make("thread-source");
+      const runId = RunId.make("run-wake");
+      const thread = {
+        id: threadId,
+        providerInstanceId: poolInstanceId,
+        modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
+        archivedAt: null,
+        deletedAt: null,
+      } as unknown as OrchestrationV2AppThread;
+      const wake = {
+        role: "user",
+        text: "Delegated task finished: FOUND_A",
+        attachments: [],
+        delegatedCompletion: { parentRunId: RunId.make("run-0"), generation: 1, taskIds: [] },
+      } as unknown as OrchestrationV2ConversationMessage;
 
-        const sourceThread = {
-          id: sourceThreadId,
-          projectId,
-          title: "Hillclimb",
-          providerInstanceId: poolInstanceId,
-          modelSelection: { instanceId: poolInstanceId, model: "gemini-4-neon" },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          worktreePath: null,
-          branch: "main",
-        } as unknown as OrchestrationV2AppThread;
-
-        const order: Array<string> = [];
-        const launched = yield* Queue.unbounded<ThreadLaunchService.ThreadLaunchInput>();
-
-        const poolRegistryLayer = PoolRuntimeRegistry.layerMemory;
-        const testLayer = Layer.mergeAll(
-          poolRegistryLayer,
-          PoolCoordinator.layerLimitRecovery.pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                poolRegistryLayer,
-                IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
-                Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                  getThread: () => Effect.succeed(sourceThread),
-                }),
-                Layer.mock(Orchestrator.OrchestratorV2)({
-                  autoArmLimitRecovery: () => Effect.succeed({} as never),
-                }),
-                Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-                  launch: (input) =>
-                    Effect.sync(() => {
-                      order.push("launch");
-                    }).pipe(Effect.andThen(Queue.offer(launched, input)), Effect.as({} as never)),
-                }),
-                Layer.mock(ServerSettings.ServerSettingsService)({
-                  getSettings: Effect.succeed({
-                    providerInstances: {
-                      [poolInstanceId]: {
-                        driver: POOL_DRIVER_KIND,
-                        displayName: "Pool",
-                        enabled: true,
-                        config: {
-                          memberDriver: "antigravity",
-                          memberInstanceIds: [brokenId, laId],
-                        },
+      const order: Array<string> = [];
+      const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+      const poolRegistryLayer = PoolRuntimeRegistry.layerMemory;
+      const testLayer = Layer.mergeAll(
+        poolRegistryLayer,
+        PoolCoordinator.layerLimitRecovery.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              poolRegistryLayer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: () => Effect.succeed(thread),
+                getThreadRecords: () => Effect.succeed({ thread, messages: [wake] } as never),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                dispatch: (command) =>
+                  Effect.sync(() => order.push("continue")).pipe(
+                    Effect.andThen(Queue.offer(dispatched, command)),
+                    Effect.as({} as never),
+                  ),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  providerInstances: {
+                    [poolInstanceId]: {
+                      driver: POOL_DRIVER_KIND,
+                      displayName: "Pool",
+                      enabled: true,
+                      config: {
+                        memberDriver: "antigravity",
+                        memberInstanceIds: [albertId, laId],
                       },
                     },
-                  } as never),
-                }),
-              ),
+                  },
+                } as never),
+              }),
             ),
           ),
-        );
+        ),
+      );
 
-        yield* Effect.gen(function* () {
-          const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
-          const recovery = yield* PoolCoordinator.PoolLimitRecovery;
+      yield* Effect.gen(function* () {
+        const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
+        const recovery = yield* PoolCoordinator.PoolLimitRecovery;
+        yield* poolRegistry.enqueueFailover({
+          threadId,
+          runId,
+          sessionStopped: Effect.sync(() => {
+            order.push("stopped");
+          }),
+        });
+        const command = yield* Queue.take(dispatched);
+        expect(order).toEqual(["stopped", "continue"]);
+        expect(command).toMatchObject({
+          type: "message.dispatch",
+          threadId,
+          text: "Continue where you left off.\n\nDelegated task finished: FOUND_A",
+        });
 
-          yield* poolRegistry.publishSnapshots([
-            makeMemberSnapshot(brokenId, "musematten", 0),
-            makeMemberSnapshot(laId, "LA", 30),
-          ]);
-          yield* poolRegistry.recordUnhealthyMember({
-            memberInstanceId: brokenId,
-            untilMs: Date.parse("2099-01-01T00:00:00.000Z"),
-          });
-
-          yield* poolRegistry.enqueueFailover({
-            sourceThreadId,
-            poolInstanceId,
-            targetMemberInstanceId: laId,
-            failedMemberLabel: "musematten",
-            targetMemberLabel: "LA",
-            runOrdinal: 1,
-            chainDepth: 1,
-            beforeLaunch: Effect.sync(() => {
-              order.push("stop-source");
-            }),
-          });
-          yield* Queue.take(launched);
-          expect(order).toEqual(["stop-source", "launch"]);
-
-          const handled = yield* recovery.tryRecoverPoolThread({
-            threadId: sourceThreadId,
-            runId: RunId.make("run-1"),
-            resetAt: "2099-01-01T02:00:00.000Z",
-          });
-          expect(handled).toBe(true);
-          const recoveryLaunch = yield* Queue.take(launched);
-          const binding = yield* poolRegistry.getThreadBinding(recoveryLaunch.threadId!);
-          expect(binding?.memberInstanceId).toBe(laId);
-        }).pipe(Effect.provide(testLayer));
-      }),
+        // At a quota reset the thread stays on its account, unless that one still cannot run it.
+        yield* poolRegistry.publishSnapshots([
+          makeMemberSnapshot(albertId, "Albert", 80),
+          makeMemberSnapshot(laId, "LA", 10),
+        ]);
+        const bind = poolRegistry.setThreadBinding({
+          threadId,
+          poolInstanceId,
+          memberInstanceId: albertId,
+        });
+        const bound = poolRegistry.getThreadBinding(threadId);
+        yield* bind;
+        yield* recovery.prepareResume(threadId);
+        expect(yield* bound).toMatchObject({ memberInstanceId: albertId });
+        yield* poolRegistry.recordUnhealthyMember({
+          memberInstanceId: albertId,
+          untilMs: Date.parse("2099-01-01T00:00:00.000Z"),
+        });
+        yield* recovery.prepareResume(threadId);
+        expect(yield* bound).toMatchObject({
+          memberInstanceId: laId,
+          needsFreshNativeThread: true,
+        });
+      }).pipe(Effect.provide(testLayer));
+    }),
   );
 });

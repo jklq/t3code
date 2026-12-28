@@ -361,17 +361,27 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
             : { type: "apply_on_next_turn" as const },
         ),
       openSession: Effect.fn("PoolAdapter.openSession")(function* (openInput) {
+        const poolBinding = poolRegistry
+          .getThreadBinding(openInput.threadId)
+          .pipe(
+            Effect.map((binding) => (binding?.poolInstanceId === instanceId ? binding : undefined)),
+          );
         const resolved = yield* poolRegistry.withSelectionLock(
           Effect.gen(function* () {
-            const existingBinding = yield* poolRegistry.getThreadBinding(openInput.threadId);
-            const stickyId =
-              existingBinding?.poolInstanceId === instanceId
-                ? existingBinding.memberInstanceId
-                : undefined;
-            const choice = yield* resolveMemberForModel(openInput.modelSelection.model, stickyId);
+            const binding = yield* poolBinding;
+            const choice = yield* resolveMemberForModel(
+              openInput.modelSelection.model,
+              binding?.memberInstanceId,
+            );
             if (!choice) return undefined;
             yield* poolRegistry.trackActiveSession(choice.memberId);
-            return choice;
+            return {
+              ...choice,
+              needsFreshNativeThread:
+                binding !== undefined &&
+                (binding.needsFreshNativeThread === true ||
+                  binding.memberInstanceId !== choice.memberId),
+            };
           }),
         );
         if (!resolved) {
@@ -384,14 +394,21 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
           });
         }
         const { memberId, memberInstance } = resolved;
+        let needsFreshNativeThread = resolved.needsFreshNativeThread;
         yield* poolRegistry.setThreadBinding({
           threadId: openInput.threadId,
           poolInstanceId: instanceId,
           memberInstanceId: memberId,
+          needsFreshNativeThread,
         });
 
+        const { initialNativeThreadId, ...sessionInput } = openInput;
         const memberSession = yield* memberInstance.orchestrationAdapter.openSession({
-          ...openInput,
+          ...sessionInput,
+          ...(initialNativeThreadId === undefined ||
+          (needsFreshNativeThread && openInput.requireExistingSession !== true)
+            ? {}
+            : { initialNativeThreadId }),
           modelSelection: rewriteModelSelectionToMember(openInput.modelSelection, memberId),
           ...(openInput.resumeFromSession
             ? {
@@ -702,47 +719,47 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
 
               const failedLabel = memberDisplayName(allSnapshots, memberId);
 
+              const turnContext = activeTurnContext;
               // Delegated subagent threads must fail honestly so the parent wakes and can retry
-              // (picking another account via the recorded cooldown/quarantine) instead of detaching a top-level thread.
+              // (picking another account via the recorded cooldown/quarantine) instead of reporting a finished task.
               if (
                 !isSubagent &&
+                turnContext !== null &&
                 nextChoice.selected !== null &&
                 !nextChoice.allDepleted &&
                 chainDepth < maxHops
               ) {
                 const targetLabel = memberDisplayName(allSnapshots, nextChoice.selected.instanceId);
-                const turnContext = activeTurnContext;
                 failedOver = true;
-                // Stop the superseded member session so lingering native subagents and wake loops
-                // cannot race the continuation thread or restart turns on the depleted account.
-                const stopFiber =
-                  turnContext === null
-                    ? null
-                    : yield* memberSession
-                        .interruptTurn({
-                          providerThread: rewriteProviderThreadForMember(
-                            turnContext.providerThread,
-                            memberInstance,
-                          ),
-                          providerTurnId: event.providerTurnId,
-                          requestRuntimeRestart: true,
-                        })
-                        .pipe(
-                          Effect.timeoutOption("5 seconds"),
-                          Effect.ignoreCause,
-                          Effect.forkDetach({ startImmediately: true }),
-                        );
-                yield* poolRegistry.enqueueFailover({
-                  sourceThreadId: openInput.threadId,
+                // Move the thread before this turn ends: a finished subagent can start the next
+                // turn at once, and it must already open on the new account.
+                yield* poolRegistry.setThreadBinding({
+                  threadId: openInput.threadId,
                   poolInstanceId: instanceId,
-                  targetMemberInstanceId: nextChoice.selected.instanceId,
-                  failedMemberLabel: failedLabel,
-                  targetMemberLabel: targetLabel,
-                  runOrdinal: event.runOrdinal,
-                  chainDepth: chainDepth + 1,
-                  ...(stopFiber === null
-                    ? {}
-                    : { beforeLaunch: Fiber.await(stopFiber).pipe(Effect.asVoid) }),
+                  memberInstanceId: nextChoice.selected.instanceId,
+                  needsFreshNativeThread: true,
+                });
+                yield* poolRegistry.setFailoverDepth(openInput.threadId, chainDepth + 1);
+                // Stop the superseded member session so lingering native subagents and wake loops
+                // cannot restart turns on the depleted account.
+                const stopFiber = yield* memberSession
+                  .interruptTurn({
+                    providerThread: rewriteProviderThreadForMember(
+                      turnContext.providerThread,
+                      memberInstance,
+                    ),
+                    providerTurnId: event.providerTurnId,
+                    requestRuntimeRestart: true,
+                  })
+                  .pipe(
+                    Effect.timeoutOption("5 seconds"),
+                    Effect.ignoreCause,
+                    Effect.forkDetach({ startImmediately: true }),
+                  );
+                yield* poolRegistry.enqueueFailover({
+                  threadId: openInput.threadId,
+                  runId: turnContext.runId,
+                  sessionStopped: Fiber.await(stopFiber).pipe(Effect.asVoid),
                 });
                 const now = yield* DateTime.now;
                 const noticeId = IdAllocator.derive.turnItemFromProviderItem({
@@ -751,16 +768,16 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                 });
                 const noticeMessage =
                   failureKind === "account_unhealthy"
-                    ? `${failedLabel} requires account verification. Continuing in a new thread with ${targetLabel}.`
-                    : `${failedLabel} reached its usage limit. Continuing in a new thread with ${targetLabel}.`;
+                    ? `${failedLabel} requires account verification. Continuing with ${targetLabel}.`
+                    : `${failedLabel} reached its usage limit. Continuing with ${targetLabel}.`;
                 const noticeEvent: ProviderAdapter.ProviderAdapterEvent = {
                   type: "turn_item.updated",
                   driver: POOL_DRIVER_KIND,
                   turnItem: {
                     id: noticeId,
                     threadId: openInput.threadId,
-                    runId: turnContext?.runId ?? null,
-                    nodeId: turnContext?.rootNodeId ?? null,
+                    runId: turnContext.runId,
+                    nodeId: turnContext.rootNodeId,
                     providerThreadId: event.providerThreadId,
                     providerTurnId: event.providerTurnId,
                     nativeItemRef: null,
@@ -919,6 +936,17 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                   ),
               }
             : {}),
+          // Reopens the session on the thread's next turn once the thread moved to another account.
+          programReplaced: poolBinding.pipe(
+            Effect.map((binding) => binding !== undefined && binding.memberInstanceId !== memberId),
+          ),
+          ...(memberSession.hasPendingBackgroundWork
+            ? {
+                hasPendingBackgroundWork: Effect.suspend(() =>
+                  failedOver ? Effect.succeed(false) : memberSession.hasPendingBackgroundWork!,
+                ),
+              }
+            : {}),
           ...(memberSession.hasPendingBackgroundWorkForThread
             ? {
                 hasPendingBackgroundWorkForThread: (providerThread, options) =>
@@ -996,6 +1024,15 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                   : {}),
               })
               .pipe(
+                Effect.tap(() => {
+                  if (!needsFreshNativeThread) return Effect.void;
+                  needsFreshNativeThread = false;
+                  return poolRegistry.setThreadBinding({
+                    threadId: openInput.threadId,
+                    poolInstanceId: instanceId,
+                    memberInstanceId: memberId,
+                  });
+                }),
                 Effect.map((thread) =>
                   rewriteProviderThreadForPool(thread, memberId, currentModel),
                 ),
@@ -1003,6 +1040,17 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
           },
           resumeThread: (input) => {
             if (input.modelSelection) currentModel = input.modelSelection.model;
+            // Failing the resume makes turn start open a fresh session with the thread's history.
+            if (needsFreshNativeThread) {
+              return Effect.fail(
+                new ProviderAdapter.ProviderAdapterResumeThreadError({
+                  driver: POOL_DRIVER_KIND,
+                  providerSessionId: openInput.providerSessionId,
+                  providerThreadId: input.providerThread.id,
+                  cause: "The native conversation belongs to another pooled account.",
+                }),
+              );
+            }
             return memberSession
               .resumeThread({
                 ...input,

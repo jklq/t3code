@@ -57,6 +57,10 @@ export interface StoryOptions extends Pick<
   readonly settings?: { readonly backgroundCompactionEnabled?: boolean };
   /** Effect types the story makes fail on purpose; any other failed effect fails the story. */
   readonly expectedFailedEffects?: ReadonlyArray<string>;
+  /** Puts a provider that delegates to others, such as the fork's Pool, in front of the stubs. */
+  readonly wrapAdapters?: (
+    stubs: ReadonlyArray<ReturnType<typeof StubAdapter.make>>,
+  ) => Effect.Effect<ReadonlyArray<ReturnType<typeof StubAdapter.make>>>;
 }
 
 export interface StoryRunner<Key extends string> {
@@ -81,6 +85,7 @@ const run = Effect.fn("Story.run")(function* (
     expectedFailedEffects = [],
     providers,
     settings,
+    wrapAdapters = Effect.succeed,
     ...harnessOptions
   }: StoryOptions & {
     readonly providers: ReadonlyArray<readonly [string, StubAdapter.StoryProviderConfig]>;
@@ -92,8 +97,8 @@ const run = Effect.fn("Story.run")(function* (
   const quiescence = Quiescence.makeController();
   const calls = Calls.make(quiescence.tracker);
   const turns = new Map<ThreadId, StubAdapter.StubTurn>();
-  const adapters = providers.map(([key, config]) =>
-    StubAdapter.make({ key, config, calls, turns }),
+  const adapters = yield* wrapAdapters(
+    providers.map(([key, config]) => StubAdapter.make({ key, config, calls, turns })),
   );
   const continuationKeys = providers.some(([, config]) => config.continuationKey !== undefined)
     ? Object.fromEntries(

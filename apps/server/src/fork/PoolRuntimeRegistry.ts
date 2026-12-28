@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -25,18 +25,16 @@ export interface PoolThreadBinding {
   readonly poolInstanceId: ProviderInstanceId;
   readonly memberInstanceId: ProviderInstanceId;
   readonly updatedAt: string;
+  /** The thread's native conversation lives on another account, so this one must start fresh. */
+  readonly needsFreshNativeThread?: true;
 }
 
+/** Asks for the turn a member could not finish to continue in the same thread. */
 export interface PoolFailoverRequest {
-  readonly sourceThreadId: ThreadId;
-  readonly poolInstanceId: ProviderInstanceId;
-  readonly targetMemberInstanceId: ProviderInstanceId;
-  readonly failedMemberLabel: string;
-  readonly targetMemberLabel: string;
-  readonly runOrdinal: number;
-  readonly chainDepth: number;
-  /** Runs before the continuation thread launches (e.g. to stop the superseded session). */
-  readonly beforeLaunch?: Effect.Effect<void> | undefined;
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  /** Settles once the superseded member session has stopped. */
+  readonly sessionStopped: Effect.Effect<void>;
 }
 
 interface UnhealthyMemberEntry {
@@ -66,6 +64,7 @@ const PersistedPoolStateSchema = Schema.Struct({
       poolInstanceId: Schema.String,
       memberInstanceId: Schema.String,
       updatedAt: Schema.String,
+      needsFreshNativeThread: Schema.optionalKey(Schema.Literal(true)),
     }),
   ),
   cooldowns: Schema.Record(Schema.String, Schema.Number),
@@ -150,6 +149,7 @@ export interface PoolRuntimeRegistryShape {
     readonly threadId: ThreadId;
     readonly poolInstanceId: ProviderInstanceId;
     readonly memberInstanceId: ProviderInstanceId;
+    readonly needsFreshNativeThread?: boolean;
   }) => Effect.Effect<void>;
   readonly getFailoverDepth: (threadId: ThreadId) => Effect.Effect<number>;
   readonly setFailoverDepth: (threadId: ThreadId, depth: number) => Effect.Effect<void>;
@@ -292,17 +292,24 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
       threadId,
       poolInstanceId,
       memberInstanceId,
+      needsFreshNativeThread,
     }: {
       readonly threadId: ThreadId;
       readonly poolInstanceId: ProviderInstanceId;
       readonly memberInstanceId: ProviderInstanceId;
+      readonly needsFreshNativeThread?: boolean;
     }) {
       const updatedAt = DateTime.formatIso(yield* DateTime.now);
       yield* updateState((current) => ({
         ...current,
         threadBindings: {
           ...current.threadBindings,
-          [threadId]: { poolInstanceId, memberInstanceId, updatedAt },
+          [threadId]: {
+            poolInstanceId,
+            memberInstanceId,
+            updatedAt,
+            ...(needsFreshNativeThread === true ? { needsFreshNativeThread } : {}),
+          },
         },
       }));
     }),
@@ -429,6 +436,7 @@ const makePersistedPoolRuntimeRegistry = Effect.fn("PoolRuntimeRegistry.makePers
               poolInstanceId: binding.poolInstanceId as ProviderInstanceId,
               memberInstanceId: binding.memberInstanceId as ProviderInstanceId,
               updatedAt: binding.updatedAt,
+              ...(binding.needsFreshNativeThread === true ? { needsFreshNativeThread: true } : {}),
             },
           ]),
         ),
