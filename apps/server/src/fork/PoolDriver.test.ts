@@ -209,6 +209,39 @@ function makeFakeMemberInstance(
   return { instance, openedModelSelections, resumedThreads, interruptCalls };
 }
 
+const startTestTurn = (
+  session: ProviderAdapter.ProviderAdapterSessionRuntime,
+  threadId: ThreadId,
+) =>
+  Effect.gen(function* () {
+    const modelSelection = { instanceId: session.instanceId, model: "gemini-4-neon" };
+    const runtimePolicy = {
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      cwd: "/tmp",
+    } as const;
+    const providerThread = yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+    yield* session.startTurn({
+      appThread: {} as never,
+      threadId,
+      runId: RunId.make("run-1"),
+      runOrdinal: 1,
+      providerTurnOrdinal: 1,
+      attemptId: RunAttemptId.make("attempt-1"),
+      rootNodeId: NodeId.make("node-1"),
+      providerThread,
+      message: {
+        messageId: MessageId.make("msg-1"),
+        text: "Go",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+      },
+      modelSelection,
+      runtimePolicy,
+    });
+  });
+
 describe("PoolDriver", () => {
   it.effect(
     "picks the least-limited member, stamps nativeMetadata, and fails over automatically when another member is available",
@@ -336,6 +369,7 @@ describe("PoolDriver", () => {
           }
 
           // Simulate LA hitting usage_limit while Albert is still available.
+          yield* startTestTurn(session, threadId);
           yield* Queue.offer(laEvents, {
             type: "turn.terminal",
             driver: ProviderDriverKind.make("antigravity"),
@@ -362,8 +396,10 @@ describe("PoolDriver", () => {
           }
 
           const failover = yield* poolRegistry.takeFailover;
-          expect(failover.sourceThreadId).toBe(threadId);
-          expect(failover.targetMemberInstanceId).toBe(albertSnapshot.instanceId);
+          expect(failover.threadId).toBe(threadId);
+          expect((yield* poolRegistry.getThreadBinding(threadId))?.memberInstanceId).toBe(
+            albertSnapshot.instanceId,
+          );
         }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
       ),
   );
@@ -822,9 +858,10 @@ describe("PoolDriver", () => {
           }
 
           const failover = yield* poolRegistry.takeFailover;
-          expect(failover.targetMemberInstanceId).toBe(mainSnapshot.instanceId);
-          expect(failover.beforeLaunch).toBeDefined();
-          yield* failover.beforeLaunch!;
+          expect((yield* poolRegistry.getThreadBinding(threadId))?.memberInstanceId).toBe(
+            mainSnapshot.instanceId,
+          );
+          yield* failover.sessionStopped;
 
           // Superseded session was interrupted with requestRuntimeRestart: true and no longer owes wakes.
           expect(la.interruptCalls).toHaveLength(1);
@@ -986,6 +1023,7 @@ describe("PoolDriver", () => {
 
           // Pool picked musematten first (0% used); musematten fails with VALIDATION_REQUIRED.
           expect(broken.openedModelSelections).toHaveLength(1);
+          yield* startTestTurn(session, threadId);
           yield* Queue.offer(brokenEvents, {
             type: "turn.terminal",
             driver: brokenSnapshot.driver,
@@ -1019,8 +1057,9 @@ describe("PoolDriver", () => {
             expect(emitted[1].status).toBe("completed");
           }
 
-          const failover = yield* poolRegistry.takeFailover;
-          expect(failover.targetMemberInstanceId).toBe(mainSnapshot.instanceId);
+          expect((yield* poolRegistry.getThreadBinding(threadId))?.memberInstanceId).toBe(
+            mainSnapshot.instanceId,
+          );
 
           // A subsequent new thread skips quarantined musematten and picks Main.
           const nowMs = yield* Clock.currentTimeMillis;
@@ -1150,9 +1189,10 @@ describe("PoolDriver", () => {
           if (emitted[1]?.type === "turn.terminal") {
             expect(emitted[1].status).toBe("completed");
           }
-          const failover = yield* poolRegistry.takeFailover;
-          expect(failover.targetMemberInstanceId).toBe(mainSnapshot.instanceId);
-          expect(failover.chainDepth).toBe(1);
+          expect((yield* poolRegistry.getThreadBinding(threadId))?.memberInstanceId).toBe(
+            mainSnapshot.instanceId,
+          );
+          expect(yield* poolRegistry.getFailoverDepth(threadId)).toBe(1);
         }).pipe(Effect.provide(PoolRuntimeRegistry.layerMemory)),
       ),
   );

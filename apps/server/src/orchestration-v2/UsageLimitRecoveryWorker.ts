@@ -66,19 +66,10 @@ const makeSweep = Effect.gen(function* () {
             limitRecovery: command.limitRecovery,
           });
         } else {
-          const handledByPool =
-            Option.isSome(poolLimitRecovery) &&
-            thread.latestRunId !== null &&
-            typeof thread.usageLimitResetAt === "string"
-              ? yield* poolLimitRecovery.value.tryRecoverPoolThread({
-                  threadId: thread.id,
-                  runId: thread.latestRunId,
-                  resetAt: thread.usageLimitResetAt,
-                })
-              : false;
-          if (!handledByPool) {
-            yield* threads.dispatch(command);
+          if (Option.isSome(poolLimitRecovery)) {
+            yield* poolLimitRecovery.value.prepareResume(thread.id);
           }
+          yield* threads.dispatch(command);
         }
       }).pipe(
         Effect.catchCause((cause) =>
