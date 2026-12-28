@@ -464,11 +464,7 @@ export const layerProduction = Layer.mergeAll(
       Layer.mergeAll(
         layerThreadManagementProvided,
         layerOrchestratorProvided,
-        PoolCoordinator.layerLimitRecovery.pipe(
-          Layer.provide(
-            Layer.mergeAll(layerOrchestratorProvided, layerThreadLaunchProvided, IdAllocator.layer),
-          ),
-        ),
+        PoolCoordinator.layerLimitRecovery.pipe(Layer.provide(layerOrchestratorProvided)),
       ),
     ),
   ),
