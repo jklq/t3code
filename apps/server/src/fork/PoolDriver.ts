@@ -38,7 +38,6 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
-import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -266,23 +265,29 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
       const memberSnapshots = yield* readMemberSnapshots;
       const cooldowns = yield* poolRegistry.getCooldowns(nowMs);
       const unhealthyMemberIds = yield* poolRegistry.getUnhealthyMemberIds(nowMs);
-      if (stickyMemberId && memberIds.includes(stickyMemberId)) {
-        const stickyInstance = yield* poolRegistry.getMemberInstance(stickyMemberId);
-        if (stickyInstance && stickyInstance.enabled) {
-          return {
-            memberId: stickyMemberId,
-            memberInstance: stickyInstance,
-          };
-        }
-      }
-      const selection = selectPoolMember({
-        members: memberSnapshots,
+      const selectionInput = {
         model,
         now: nowMs,
         cooldowns,
         unhealthyMemberIds,
         activeSessionCounts: yield* poolRegistry.getActiveSessionCounts,
-      });
+      };
+      const selection = selectPoolMember({ ...selectionInput, members: memberSnapshots });
+      if (stickyMemberId && memberIds.includes(stickyMemberId)) {
+        const stickyInstance = yield* poolRegistry.getMemberInstance(stickyMemberId);
+        const stickySnapshots = memberSnapshots.filter(
+          ({ instanceId }) => instanceId === stickyMemberId,
+        );
+        const sticky = selectPoolMember({ ...selectionInput, members: stickySnapshots });
+        // Moving costs the thread its native history, so leave only a member known to fail; one
+        // whose status has not loaded yet may be fine.
+        const canRun =
+          stickySnapshots.length === 0 || (sticky.selected !== null && !sticky.allDepleted);
+        const othersCanRun = selection.selected !== null && !selection.allDepleted;
+        if (stickyInstance?.enabled && (canRun || !othersCanRun)) {
+          return { memberId: stickyMemberId, memberInstance: stickyInstance };
+        }
+      }
       const candidateId = selection.selected?.instanceId ?? memberIds[0];
       if (!candidateId) return undefined;
       const memberInstance = yield* poolRegistry.getMemberInstance(candidateId);
@@ -705,7 +710,6 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                 (activeTurnContext !== null &&
                   nowMs - activeTurnContext.startedAtMs >= PRODUCTIVE_TURN_RESET_MS);
               const chainDepth = turnWasProductive ? 0 : rawChainDepth;
-              const isSubagent = yield* poolRegistry.isSubagentThread(openInput.threadId);
 
               const nextChoice = selectPoolMember({
                 members: memberSnapshots,
@@ -720,14 +724,13 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
               const failedLabel = memberDisplayName(allSnapshots, memberId);
 
               const turnContext = activeTurnContext;
-              // Delegated subagent threads must fail honestly so the parent wakes and can retry
-              // (picking another account via the recorded cooldown/quarantine) instead of reporting a finished task.
+              // Queued before this turn ends, so a parent keeps waiting for a subagent that moves.
               if (
-                !isSubagent &&
                 turnContext !== null &&
                 nextChoice.selected !== null &&
                 !nextChoice.allDepleted &&
-                chainDepth < maxHops
+                chainDepth < maxHops &&
+                (yield* poolRegistry.continueThread(openInput.threadId, turnContext.runId))
               ) {
                 const targetLabel = memberDisplayName(allSnapshots, nextChoice.selected.instanceId);
                 failedOver = true;
@@ -742,7 +745,7 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                 yield* poolRegistry.setFailoverDepth(openInput.threadId, chainDepth + 1);
                 // Stop the superseded member session so lingering native subagents and wake loops
                 // cannot restart turns on the depleted account.
-                const stopFiber = yield* memberSession
+                yield* memberSession
                   .interruptTurn({
                     providerThread: rewriteProviderThreadForMember(
                       turnContext.providerThread,
@@ -756,11 +759,6 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                     Effect.ignoreCause,
                     Effect.forkDetach({ startImmediately: true }),
                   );
-                yield* poolRegistry.enqueueFailover({
-                  threadId: openInput.threadId,
-                  runId: turnContext.runId,
-                  sessionStopped: Fiber.await(stopFiber).pipe(Effect.asVoid),
-                });
                 const now = yield* DateTime.now;
                 const noticeId = IdAllocator.derive.turnItemFromProviderItem({
                   driver: POOL_DRIVER_KIND,
@@ -861,7 +859,7 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
               // Account-level verification/auth failure with no healthy non-depleted member:
               // if healthy members exist and are merely waiting on quota reset, surface usage_limit
               // on their earliest reset so auto-continue wakes on a healthy account.
-              if (!isSubagent && allEvaluation.allDepleted && allEvaluation.earliestResetAt) {
+              if (allEvaluation.allDepleted && allEvaluation.earliestResetAt) {
                 const failedTerminal: ProviderAdapter.ProviderAdapterEvent = {
                   type: "turn.terminal",
                   driver: POOL_DRIVER_KIND,
@@ -936,9 +934,12 @@ export const PoolDriver: ProviderDriver<PoolConfig, PoolDriverEnv> = {
                   ),
               }
             : {}),
-          // Reopens the session on the thread's next turn once the thread moved to another account.
+          // Reopens the session for the thread's next turn when that belongs on another account.
           programReplaced: poolBinding.pipe(
-            Effect.map((binding) => binding !== undefined && binding.memberInstanceId !== memberId),
+            Effect.flatMap((binding) =>
+              resolveMemberForModel(currentModel, binding?.memberInstanceId ?? memberId),
+            ),
+            Effect.map((choice) => choice !== undefined && choice.memberId !== memberId),
           ),
           ...(memberSession.hasPendingBackgroundWork
             ? {
