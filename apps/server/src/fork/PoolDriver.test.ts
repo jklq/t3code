@@ -297,6 +297,7 @@ describe("PoolDriver", () => {
             getInstance: (id) => Effect.succeed(byId.get(id)),
             refreshInstance: () => Effect.void,
           });
+          yield* poolRegistry.attachContinuation(() => Effect.succeed(true));
           yield* poolRegistry.publishSnapshots([albertSnapshot, laSnapshot]);
 
           const pool = yield* PoolDriver.create({
@@ -426,8 +427,6 @@ describe("PoolDriver", () => {
             expect(emitted[1].status).toBe("completed");
           }
 
-          const failover = yield* poolRegistry.takeFailover;
-          expect(failover.threadId).toBe(threadId);
           expect((yield* poolRegistry.getThreadBinding(threadId))?.memberInstanceId).toBe(
             albertSnapshot.instanceId,
           );
@@ -521,7 +520,7 @@ describe("PoolDriver", () => {
   );
 
   it.effect(
-    "spreads concurrent sessions across comfortable accounts, rewrites subagent events, and fails subagent usage limits honestly",
+    "spreads concurrent sessions across comfortable accounts, rewrites subagent events, and fails honestly when the turn cannot continue",
     () =>
       Effect.gen(function* () {
         const poolRegistry = yield* PoolRuntimeRegistry.PoolRuntimeRegistry;
@@ -543,9 +542,6 @@ describe("PoolDriver", () => {
           getInstance: (id) => Effect.succeed(byId.get(id)),
           refreshInstance: () => Effect.void,
         });
-        yield* poolRegistry.attachSubagentClassifier((id) =>
-          Effect.succeed(id === subagentThreadId),
-        );
         yield* poolRegistry.publishSnapshots([albertSnapshot, laSnapshot]);
 
         const poolInstanceId = ProviderInstanceId.make("pool_main");
@@ -681,7 +677,7 @@ describe("PoolDriver", () => {
               expect(projected[1].turnItem.providerInstanceId).toBe(poolInstanceId);
             }
 
-            // 3. Subagent usage_limit records cooldown and fails honestly without detached failover.
+            // 3. A usage limit that cannot continue elsewhere records the cooldown and fails honestly.
             yield* Queue.offer(activeEvents, {
               type: "turn.terminal",
               driver: laSnapshot.driver,
@@ -749,6 +745,7 @@ describe("PoolDriver", () => {
             getInstance: (id) => Effect.succeed(byId.get(id)),
             refreshInstance: () => Effect.void,
           });
+          yield* poolRegistry.attachContinuation(() => Effect.succeed(true));
           yield* poolRegistry.publishSnapshots([laSnapshot, mainSnapshot]);
 
           const poolInstanceId = ProviderInstanceId.make("pool_main");
@@ -888,11 +885,9 @@ describe("PoolDriver", () => {
             expect(emitted[2].status).toBe("completed");
           }
 
-          const failover = yield* poolRegistry.takeFailover;
           expect((yield* poolRegistry.getThreadBinding(threadId))?.memberInstanceId).toBe(
             mainSnapshot.instanceId,
           );
-          yield* failover.sessionStopped;
 
           // Superseded session was interrupted with requestRuntimeRestart: true and no longer owes wakes.
           expect(la.interruptCalls).toHaveLength(1);
@@ -1029,6 +1024,7 @@ describe("PoolDriver", () => {
             getInstance: (id) => Effect.succeed(byId.get(id)),
             refreshInstance: () => Effect.void,
           });
+          yield* poolRegistry.attachContinuation(() => Effect.succeed(true));
           yield* poolRegistry.publishSnapshots([brokenSnapshot, mainSnapshot]);
 
           const poolInstanceId = ProviderInstanceId.make("pool_main");
@@ -1147,6 +1143,7 @@ describe("PoolDriver", () => {
             getInstance: (id) => Effect.succeed(byId.get(id)),
             refreshInstance: () => Effect.void,
           });
+          yield* poolRegistry.attachContinuation(() => Effect.succeed(true));
           yield* poolRegistry.publishSnapshots([laSnapshot, mainSnapshot]);
 
           const poolInstanceId = ProviderInstanceId.make("pool_main");

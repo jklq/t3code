@@ -459,14 +459,9 @@ export const layerProduction = Layer.mergeAll(
   layerSecretRequestsProvided,
   layerFeedbackStoreProvided,
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
+  PoolCoordinator.layerContinuation.pipe(Layer.provide(layerOrchestratorProvided)),
   UsageLimitRecoveryWorker.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        layerThreadManagementProvided,
-        layerOrchestratorProvided,
-        PoolCoordinator.layerLimitRecovery.pipe(Layer.provide(layerOrchestratorProvided)),
-      ),
-    ),
+    Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
   ),
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,

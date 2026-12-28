@@ -15,7 +15,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -31,14 +30,6 @@ export interface PoolThreadBinding {
   readonly updatedAt: string;
   /** The thread's native conversation lives on another account, so this one must start fresh. */
   readonly needsFreshNativeThread?: true;
-}
-
-/** Asks for the turn a member could not finish to continue in the same thread. */
-export interface PoolFailoverRequest {
-  readonly threadId: ThreadId;
-  readonly runId: RunId;
-  /** Settles once the superseded member session has stopped. */
-  readonly sessionStopped: Effect.Effect<void>;
 }
 
 interface UnhealthyMemberEntry {
@@ -141,10 +132,11 @@ export interface PoolRuntimeRegistryHost {
 
 export interface PoolRuntimeRegistryShape {
   readonly attachHost: (host: PoolRuntimeRegistryHost) => Effect.Effect<void>;
-  readonly attachSubagentClassifier: (
-    isSubagentThread: (threadId: ThreadId) => Effect.Effect<boolean>,
+  readonly attachContinuation: (
+    continueThread: (threadId: ThreadId, runId: RunId) => Effect.Effect<boolean>,
   ) => Effect.Effect<void>;
-  readonly isSubagentThread: (threadId: ThreadId) => Effect.Effect<boolean>;
+  /** Queues the turn a member could not finish to continue in its thread; false when it could not. */
+  readonly continueThread: (threadId: ThreadId, runId: RunId) => Effect.Effect<boolean>;
   readonly publishSnapshots: (snapshots: ReadonlyArray<ServerProvider>) => Effect.Effect<void>;
   readonly getSnapshots: Effect.Effect<ReadonlyArray<ServerProvider>>;
   readonly streamSnapshots: Stream.Stream<ReadonlyArray<ServerProvider>>;
@@ -179,8 +171,6 @@ export interface PoolRuntimeRegistryShape {
     readonly observedUsageCheckedAt?: string | undefined;
   }) => Effect.Effect<void>;
   readonly clearUnhealthyMember: (memberInstanceId: ProviderInstanceId) => Effect.Effect<void>;
-  readonly enqueueFailover: (request: PoolFailoverRequest) => Effect.Effect<void>;
-  readonly takeFailover: Effect.Effect<PoolFailoverRequest>;
 }
 
 export class PoolRuntimeRegistry extends Context.Service<
@@ -194,12 +184,11 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
 ) {
   const snapshotsRef = yield* SubscriptionRef.make<ReadonlyArray<ServerProvider>>([]);
   const hostRef = yield* Ref.make<PoolRuntimeRegistryHost | null>(null);
-  const subagentClassifierRef = yield* Ref.make<
-    ((threadId: ThreadId) => Effect.Effect<boolean>) | null
+  const continuationRef = yield* Ref.make<
+    ((threadId: ThreadId, runId: RunId) => Effect.Effect<boolean>) | null
   >(null);
   const activeSessionsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, number>>(new Map());
   const selectionLock = yield* Semaphore.make(1);
-  const failoverQueue = yield* Queue.unbounded<PoolFailoverRequest>();
   const stateRef = yield* Ref.make<PersistedPoolState>(initialState);
 
   const updateState = Effect.fn("PoolRuntimeRegistry.updateState")(function* (
@@ -216,16 +205,16 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
     attachHost: Effect.fn("PoolRuntimeRegistry.attachHost")((host: PoolRuntimeRegistryHost) =>
       Ref.set(hostRef, host),
     ),
-    attachSubagentClassifier: Effect.fn("PoolRuntimeRegistry.attachSubagentClassifier")(
-      (classifier: (threadId: ThreadId) => Effect.Effect<boolean>) =>
-        Ref.set(subagentClassifierRef, classifier),
+    attachContinuation: Effect.fn("PoolRuntimeRegistry.attachContinuation")(
+      (continueThread: (threadId: ThreadId, runId: RunId) => Effect.Effect<boolean>) =>
+        Ref.set(continuationRef, continueThread),
     ),
-    isSubagentThread: Effect.fn("PoolRuntimeRegistry.isSubagentThread")(function* (
+    continueThread: Effect.fn("PoolRuntimeRegistry.continueThread")(function* (
       threadId: ThreadId,
+      runId: RunId,
     ) {
-      const classifier = yield* Ref.get(subagentClassifierRef);
-      if (classifier === null) return false;
-      return yield* classifier(threadId).pipe(Effect.orElseSucceed(() => false));
+      const continueThread = yield* Ref.get(continuationRef);
+      return continueThread !== null && (yield* continueThread(threadId, runId));
     }),
     publishSnapshots: Effect.fn("PoolRuntimeRegistry.publishSnapshots")(function* (
       snapshots: ReadonlyArray<ServerProvider>,
@@ -433,10 +422,6 @@ const makeRegistryFromState = Effect.fn("PoolRuntimeRegistry.make")(function* (
           });
         }),
     ),
-    enqueueFailover: Effect.fn("PoolRuntimeRegistry.enqueueFailover")(
-      (request: PoolFailoverRequest) => Queue.offer(failoverQueue, request).pipe(Effect.asVoid),
-    ),
-    takeFailover: Queue.take(failoverQueue),
   });
 });
 

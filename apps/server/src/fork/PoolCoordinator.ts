@@ -3,10 +3,7 @@ import type {
   OrchestrationV2Command,
   OrchestrationV2ConversationMessage,
 } from "@t3tools/contracts/orchestrationV2";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { parsePoolConfig, POOL_DRIVER_KIND, selectPoolMember } from "@t3tools/shared/usageLimits";
-import * as Clock from "effect/Clock";
-import * as Context from "effect/Context";
+import { POOL_DRIVER_KIND } from "@t3tools/shared/usageLimits";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -18,19 +15,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import * as PoolRuntimeRegistry from "./PoolRuntimeRegistry.ts";
-
-export class PoolLimitRecovery extends Context.Service<
-  PoolLimitRecovery,
-  {
-    /**
-     * Called before a thread resumes at its quota reset: keeps the thread on its account when that
-     * account has quota again, and otherwise moves it to the best member. No-op for other threads.
-     */
-    readonly prepareResume: (threadId: ThreadId) => Effect.Effect<void>;
-  }
->()("t3/fork/PoolCoordinator/PoolLimitRecovery") {}
 
 /**
  * Repairs legacy pool provider threads whose persisted `nativeThreadRef.driver` still names the
@@ -122,96 +107,34 @@ export const failoverContinuation = (input: {
   creationSource: "server",
 });
 
-/** Continues threads in place after a pool failover and picks the account for reset-time resumes. */
-export const layerLimitRecovery: Layer.Layer<
-  PoolLimitRecovery,
+/** Lets the pool queue a failed turn's continuation in the same thread. */
+export const layerContinuation: Layer.Layer<
   never,
-  | ProjectionStore.ProjectionStoreV2
-  | Orchestrator.OrchestratorV2
-  | ServerSettings.ServerSettingsService
-> = Layer.effect(
-  PoolLimitRecovery,
+  never,
+  ProjectionStore.ProjectionStoreV2 | Orchestrator.OrchestratorV2
+> = Layer.effectDiscard(
   Effect.gen(function* () {
-    const maybePoolRegistry = yield* Effect.serviceOption(PoolRuntimeRegistry.PoolRuntimeRegistry);
-    if (Option.isNone(maybePoolRegistry)) {
-      return PoolLimitRecovery.of({
-        prepareResume: Effect.fn("PoolLimitRecovery.prepareResume")(() => Effect.void),
-      });
-    }
-    const poolRegistry = maybePoolRegistry.value;
+    const poolRegistry = yield* Effect.serviceOption(PoolRuntimeRegistry.PoolRuntimeRegistry);
+    if (Option.isNone(poolRegistry)) return;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const settings = yield* ServerSettings.ServerSettingsService;
-
-    yield* poolRegistry.attachSubagentClassifier((threadId) =>
-      projections.getThread(threadId).pipe(
-        Effect.map((thread) => thread.lineage?.relationshipToParent === "subagent"),
-        Effect.orElseSucceed(() => false),
-      ),
-    );
-
-    yield* forkParked(
-      Effect.forever(
-        Effect.gen(function* () {
-          const { threadId, runId, sessionStopped } = yield* poolRegistry.takeFailover;
-          yield* Effect.gen(function* () {
-            yield* sessionStopped.pipe(Effect.timeoutOption("5 seconds"), Effect.ignoreCause);
-            const thread = yield* projections.getThread(threadId);
-            if (thread.archivedAt !== null || thread.deletedAt !== null) return;
-            const { messages } = yield* projections.getThreadRecords(threadId, ["messages"], {
-              messageRunIds: [runId],
-              messageRoles: ["user"],
-            });
-            yield* orchestrator.dispatch(failoverContinuation({ threadId, runId, messages }));
-          }).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("fork.pool.failover-continue-failed", { threadId, cause }),
-            ),
-          );
-        }),
-      ),
-    );
-
-    return PoolLimitRecovery.of({
-      prepareResume: Effect.fn("PoolLimitRecovery.prepareResume")(function* (threadId) {
-        const thread = yield* projections
-          .getThread(threadId)
-          .pipe(Effect.orElseSucceed(() => null));
-        const currentSettings = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-        if (thread === null || currentSettings === null) return;
-        const poolInstanceId = thread.providerInstanceId;
-        const instanceConfig = currentSettings.providerInstances[poolInstanceId];
-        if (instanceConfig?.driver !== POOL_DRIVER_KIND) return;
-
-        const { memberInstanceIds } = parsePoolConfig(instanceConfig.config);
-        const nowMs = yield* Clock.currentTimeMillis;
-        const snapshots = yield* poolRegistry.getSnapshots;
-        const selectionInput = {
-          model: thread.modelSelection.model,
-          now: nowMs,
-          cooldowns: yield* poolRegistry.getCooldowns(nowMs),
-          unhealthyMemberIds: yield* poolRegistry.getUnhealthyMemberIds(nowMs),
-          activeSessionCounts: yield* poolRegistry.getActiveSessionCounts,
-        };
-        const select = (ids: ReadonlyArray<ProviderInstanceId>) =>
-          selectPoolMember({
-            ...selectionInput,
-            members: snapshots.filter((snapshot) => ids.includes(snapshot.instanceId)),
-          });
-        const boundMemberId = (yield* poolRegistry.getThreadBinding(threadId))?.memberInstanceId;
-        if (boundMemberId !== undefined && memberInstanceIds.includes(boundMemberId)) {
-          const bound = select([boundMemberId]);
-          if (bound.selected !== null && !bound.allDepleted) return;
-        }
-        const target = select(memberInstanceIds).selected?.instanceId;
-        if (target === undefined || target === boundMemberId) return;
-        yield* poolRegistry.setThreadBinding({
-          threadId,
-          poolInstanceId,
-          memberInstanceId: target,
-          needsFreshNativeThread: true,
+    yield* poolRegistry.value.attachContinuation((threadId, runId) =>
+      Effect.gen(function* () {
+        const { messages } = yield* projections.getThreadRecords(threadId, ["messages"], {
+          messageRunIds: [runId],
+          messageRoles: ["user"],
         });
-      }),
-    });
+        yield* orchestrator.dispatch(failoverContinuation({ threadId, runId, messages }));
+        return true;
+      }).pipe(
+        // The turn's end waits for this, so a stuck dispatch must not hold it.
+        Effect.timeout("10 seconds"),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("fork.pool.continue-failed", { threadId, cause }).pipe(
+            Effect.as(false),
+          ),
+        ),
+      ),
+    );
   }),
 );
